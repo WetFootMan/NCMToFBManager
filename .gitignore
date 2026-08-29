@@ -1,0 +1,17 @@
+.vs/
+dist/
+deps/
+**/build/
+**/x64/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+*.pdb
+*.obj
+*.lib
+*.exp
+*.dll
+*.zip
+*.fb2k-component
+*.plugin
