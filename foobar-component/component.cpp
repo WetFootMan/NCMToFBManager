@@ -4,9 +4,10 @@
 
 DECLARE_COMPONENT_VERSION(
     "FiosLivetube-NCMtoFB",
-    "0.1.0",
-    "One-way 48 kHz / 16-bit / stereo PCM relay from NetEase Cloud Music "
-    "to the foobar2000 playback engine.\n\nGPL-3.0-only");
+    "0.2.0",
+    "Relays NetEase Cloud Music source URLs and one-way playback commands "
+    "to foobar2000, where the original compressed stream is decoded.\n\n"
+    "GPL-3.0-only");
 
 VALIDATE_COMPONENT_FILENAME("foo_ncm_pcm_bridge.dll");
 FOOBAR2000_IMPLEMENT_CFG_VAR_DOWNGRADE;

@@ -70,7 +70,7 @@
     <ClCompile Include="PCH.cpp"><PrecompiledHeader>Create</PrecompiledHeader></ClCompile>
     <ClCompile Include="bridge.cpp" />
     <ClCompile Include="component.cpp" />
-    <ClCompile Include="input_live.cpp" />
+    <ClCompile Include="input_stream.cpp" />
     <ClInclude Include="bridge.h" />
     <ClInclude Include="stdafx.h" />
   </ItemGroup>

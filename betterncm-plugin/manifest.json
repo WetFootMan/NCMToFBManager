@@ -3,9 +3,9 @@
   "name": "FiosLivetube-NCMtoFB",
   "slug": "NCMFoobarPCMBridge",
   "type": "extension",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "fiocadny",
-  "description": "将网易云音乐实时 PCM 单向送入 foobar2000 播放引擎",
+  "description": "将网易云音乐的曲目源与播放控制交给 foobar2000，由 foobar2000 解码并输出",
   "betterncm_version": ">=1.0.0",
   "ncm3-compatible": true,
   "injects": {

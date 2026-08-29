@@ -1,51 +1,93 @@
 # Architecture
 
-## 数据流
+## 0.2.0 数据流
 
 ```text
-网易云 UI / 播放控制
-        |
-        v
-网易云 AudioPlayer 解码与 PCM 回调
-        |
-        v
-BetterNCM 插件 -- WebSocket (127.0.0.1:37391) --> foobar2000 输入组件
-                                                        |
-                                                        v
-                                              2 秒预缓冲 / 12 秒队列
-                                                        |
-                                                        v
-                                             foobar2000 DSP 与输出设备
+网易云 UI
+  │
+  ├─ audioplayer.load ── 音频源 / 元数据 ───────────┐
+  ├─ play / pause / seek / stop ── 控制命令 ───────┤
+  │                                                ▼
+  └─ 网易云影子播放 ── Windows 会话静音      本机 WebSocket v2
+                                                   │
+                                                   ▼
+                                      ncm-bridge://<session>
+                                                   │
+                                                   ▼
+                                    foobar2000 输入解码器
+                                                   │
+                                                   ▼
+                                       DSP / ReplayGain / 输出
 ```
 
-网易云音乐始终是控制端。组件只把当前 PCM 作为不可 seek 的 `ncm-pcm://live` 输入交给 foobar2000，因此不需要劫持 UI、注入网易云原生进程或同步两个播放器的状态机。
+网易云是唯一控制端。BetterNCM 插件观察原生播放调用，但不取消它们；foobar2000 组件负责静音网易云的 Windows 音频会话。这样网易云原生 UI 和内部进度仍能工作，而可听音频来自 foobar2000。
 
-## 线协议
+与 0.1.0 相比，0.2.0 不订阅可视化 PCM 回调，不再建立 PCM 环形队列，也不做固定 48 kHz / 16-bit / 双声道转换。组件把 HTTP/HTTPS 地址或普通本地文件交给 `input_entry::g_open_for_decoding`，由 foobar2000 的输入系统选择实际解码器。HTTP/HTTPS 源先通过 foobar2000 的 HTTP 文件系统打开，再以 `ncm-stream.<format>` 作为不含签名查询串的解码提示；网络缓存、Range 请求和 seek 能力仍由 foobar2000 管理。
 
-- 地址：`ws://127.0.0.1:37391/ncm-foobar/v1?token=...`
-- WebSocket 客户端：BetterNCM 插件。
-- 文本帧：当前只发送一条 `hello` 描述，组件忽略未知文本帧。
-- 二进制帧：连续的 signed 16-bit little-endian、48 kHz、双声道交错 PCM。
-- 不传输曲目标识、时间戳、采样率协商或控制命令。
-- 每个二进制帧在进入队列前截断到完整的 PCM frame 边界。
+## WebSocket v2 协议
 
-固定 `token` 是公开协议标记，不是身份认证。服务端仅绑定 IPv4 回环地址，并限制单帧为 4 MiB。
+- 地址：`ws://127.0.0.1:37391/ncm-foobar/v2?token=...`
+- 客户端：BetterNCM 插件。
+- 帧类型：只接受完整、带掩码的 WebSocket 文本帧；单帧上限 256 KiB。
+- 字段：每条消息由制表符分隔，各字段单独使用 `encodeURIComponent` 百分号编码。
+- 固定 `token` 是公开的协议版本标记，不是身份认证。
 
-## 缓冲策略
+命令：
 
-网易云 PCM 回调并非严格等间隔。foobar2000 解码线程又会主动预读；若队列一空就返回静音，会把普通 10–30 ms 调度抖动变成可听断点。
+```text
+HELLO  2  source-stream-control
+LOAD   session  source  format  title  artist  album  durationMs  playId
+PLAY   session  positionMs
+PAUSE  session  positionMs  holdMs
+SEEK   session  positionMs
+STOP   session
+CLEAR  session
+```
 
-当前策略：
+语义：
 
-- 初次累计 2 秒真实 PCM 后才向 foobar2000 出帧；
-- 播放中队列短暂为空时等待真实 PCM，不合成静音；
-- 队列最多保留 12 秒，超过上限时丢弃最旧数据，避免延迟无限增长；
-- WebSocket 断开时清空队列并结束当前 live input。
+- `LOAD`：登记一个新曲目会话，并立即取得网易云静音所有权；若上一会话仍在播放则停止它。
+- `PLAY`：首次播放或已经释放输出时，从记录位置打开 `ncm-bridge://<session>`；短暂停恢复时直接解除暂停。
+- `PAUSE`：立即暂停，并启动可取消的释放计时器。重复的同一暂停事件不会延长等待时间。
+- `SEEK`：未释放时直接调用 foobar2000 seek；已释放时只更新下次重开位置。
+- `STOP`：停止 foobar2000，但保留源、网易云静音所有权和再次 PLAY 的能力。
+- `CLEAR`：停止、清除当前会话并恢复网易云原来的静音状态。关闭桥接或遇到不支持的源时使用。
+- WebSocket 断开：等价于强制 CLEAR。
 
-代价是固定的启动延迟，以及切歌时没有基于 PTS 的精确队列切分。
+服务端只接受 HTTP/HTTPS、`file://`、Windows 盘符绝对路径和 UNC 路径，并拒绝递归的 `ncm-bridge://` 输入。
+
+## 会话与切歌
+
+每次 `LOAD` 都使用新的 session ID。主线程动作同时携带 session 与 revision；动作真正执行前必须再次匹配当前状态，因此旧曲目的延迟 PAUSE、SEEK 或计时器不能作用于新曲目。
+
+组件在活动播放列表中删除旧的 `ncm-bridge://` 临时项目，只保留当前会话。普通用户曲目不会被删除。
+
+0.1.0 的爆音高风险路径是“旧 PCM 队列未切净”和“网易云原声短暂漏出”。0.2.0 分别通过独立源解码、会话隔离，以及 LOAD/STOP 期间持续持有网易云静音来消除这两类路径。
+
+## 暂停 5 秒后释放
+
+```text
+PLAYING
+  │ PAUSE：立即 pause(true)，记录 foobar 实际位置
+  ▼
+PAUSED_HELD ── 5 秒内 PLAY ──> 取消计时器，pause(false)
+  │
+  └─ 计时到期且 session/revision 未变化
+                  ▼
+             PAUSED_RELEASED
+                  │ PLAY
+                  ▼
+        从记录位置重新打开源
+```
+
+计时器运行在独立线程，只负责检查 deadline、session 和 revision。所有 foobar2000 播放 API 都通过主线程回调调用。恢复、切歌、STOP、CLEAR 或断线都会使旧计时器失效。
+
+默认 `holdMs=5000`，BetterNCM 设置允许 0–60000 ms。释放动作调用 foobar2000 stop，因此 WASAPI Exclusive/ASIO 设备会被输出链正常关闭，而不是只把数据源挂起。
 
 ## 网易云音频会话
 
-连接建立后，foobar2000 组件枚举所有活动输出设备上的 Windows Core Audio 会话，找到进程名为 `cloudmusic.exe` 的会话并记录原静音状态。连接期间每秒重扫，以覆盖网易云新建的会话；断开后恢复各会话原状态。
+组件枚举所有活动输出设备上的 Windows Core Audio 会话，只处理进程名为 `cloudmusic.exe` 的会话，并记录每个会话原来的静音状态。
 
-这只消除重复出声，不改变网易云必须成功打开某个输出设备后才产出 PCM 的行为。foobar2000 独占设备时，应给网易云选择另一张输出设备。
+当桥接拥有一个受支持源时，每 250 ms 重扫一次，以覆盖网易云在切歌或改设置时新建的音频会话；CLEAR 或断线后恢复记录的原状态。暂停超过 5 秒只释放 foobar2000 输出，不解除网易云静音，因为当前曲目仍归桥接控制。
+
+这不会绕过网易云客户端对输出设备的初始化要求。foobar2000 独占一张设备时，网易云仍需选择另一张可打开的输出设备。

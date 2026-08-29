@@ -1,5 +1,6 @@
 .vs/
 dist/
+.local-test-backup/
 deps/
 **/build/
 **/x64/

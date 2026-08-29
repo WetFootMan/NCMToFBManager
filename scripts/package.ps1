@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$version = '0.1.0'
+$version = '0.2.0'
 $assetStem = 'FiosLivetube-NCMtoFB'
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $dist = Join-Path $repoRoot 'dist'

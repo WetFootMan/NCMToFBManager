@@ -2,9 +2,11 @@
 
 ## InfLink-rs
 
-The BetterNCM PCM capture and singleton subscription approach was derived from [InfLink-rs](https://github.com/apoint123/inflink-rs), inspected at commit `8514ca0b797b366f6168f7a2612f255eb435af83`.
+The BetterNCM playback-module discovery and singleton subscription approach was derived from [InfLink-rs](https://github.com/apoint123/inflink-rs), inspected at commit `8514ca0b797b366f6168f7a2612f255eb435af83`.
 
 InfLink-rs is licensed under the GNU General Public License v3.0 only. The complete GPL-3.0 text is included in this repository as `LICENSE`.
+
+The 0.1.0 PCM transport also used its visualization-callback approach. Version 0.2.0 no longer transports PCM, but retains the relevant BetterNCM module-discovery structure.
 
 ## foobar2000 2.x SDK
 

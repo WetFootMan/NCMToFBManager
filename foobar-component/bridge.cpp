@@ -5,50 +5,557 @@
 namespace ncmbridge {
 namespace {
 
-constexpr size_t kMaxQueuedBytes = kSampleRate * kBytesPerFrame * 12; // twelve seconds
-constexpr size_t kPrefillBytes = kSampleRate * kBytesPerFrame * 2; // two seconds
+constexpr size_t kMaxTextFrameBytes = 256 * 1024;
+constexpr size_t kMaxRememberedTracks = 16;
+constexpr unsigned kDefaultPauseHoldMs = 5000;
+constexpr unsigned kMaxPauseHoldMs = 60000;
 
 std::atomic<bool> g_stopping{false};
 std::thread g_serverThread;
+std::thread g_pauseTimerThread;
 std::mutex g_socketMutex;
 SOCKET g_listenSocket = INVALID_SOCKET;
 SOCKET g_clientSocket = INVALID_SOCKET;
 
-class StartLiveInputCallback : public main_thread_callback {
-public:
-    void callback_run() override {
-        try {
-            auto playlists = playlist_manager::get();
-            const t_size count = playlists->activeplaylist_get_item_count();
-            for (t_size i = 0; i < count; ++i) {
-                metadb_handle_ptr item;
-                if (playlists->activeplaylist_get_item_handle(item, i) &&
-                    stricmp_utf8(item->get_path(), "ncm-pcm://live") == 0) {
-                    playlists->activeplaylist_execute_default_action(i);
-                    return;
-                }
-            }
+std::mutex g_tracksMutex;
+std::unordered_map<std::string, TrackDescriptor> g_tracks;
+std::deque<std::string> g_trackOrder;
 
-            pfc::list_t<const char*> locations;
-            locations.add_item("ncm-pcm://live");
-            if (playlists->activeplaylist_add_locations(
-                    locations, true, core_api::get_main_window())) {
-                const t_size newCount = playlists->activeplaylist_get_item_count();
-                if (newCount > 0) {
-                    playlists->activeplaylist_execute_default_action(newCount - 1);
-                }
-            }
-        } catch (const std::exception& e) {
-            pfc::string8 message;
-            message << "NCM PCM Bridge: cannot start live input: " << e.what();
-            console::print(message);
-        }
-    }
+struct PlaybackState {
+    std::string sessionId;
+    bool loaded = false;
+    bool playing = false;
+    bool paused = false;
+    bool released = true;
+    bool timerArmed = false;
+    double positionSeconds = 0;
+    uint64_t revision = 0;
+    std::chrono::steady_clock::time_point releaseDeadline{};
 };
 
-void queueStartLiveInput() {
+std::mutex g_stateMutex;
+std::condition_variable g_stateCv;
+PlaybackState g_state;
+std::atomic<bool> g_shouldMuteCloudMusic{false};
+
+enum class MainActionKind {
+    Start,
+    Pause,
+    Resume,
+    Seek,
+    ReleaseAfterPause,
+    StopSession,
+};
+
+struct MainAction {
+    MainActionKind kind = MainActionKind::StopSession;
+    std::string sessionId;
+    uint64_t revision = 0;
+    double positionSeconds = 0;
+};
+
+void logLine(const char* text) {
+    console::print(text);
+}
+
+void logSession(const char* prefix, const std::string& sessionId) {
+    pfc::string8 message;
+    message << prefix << sessionId.c_str();
+    console::print(message);
+}
+
+void logSessionPosition(const char* prefix, const std::string& sessionId, double seconds) {
+    pfc::string8 message;
+    message << prefix << sessionId.c_str() << " at "
+            << pfc::format_float(seconds, 0, 3) << " s";
+    console::print(message);
+}
+
+bool validSessionId(const std::string& value) {
+    if (value.empty() || value.size() > 128) return false;
+    return std::all_of(value.begin(), value.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_';
+    });
+}
+
+bool startsWithNoCase(const std::string& value, const char* prefix) {
+    const size_t prefixLength = std::strlen(prefix);
+    return value.size() >= prefixLength &&
+        _strnicmp(value.c_str(), prefix, prefixLength) == 0;
+}
+
+bool validSource(const std::string& value) {
+    if (value.empty() || value.size() > 64 * 1024 ||
+        value.find('\0') != std::string::npos || isBridgePath(value.c_str())) {
+        return false;
+    }
+    if (startsWithNoCase(value, "https://") || startsWithNoCase(value, "http://") ||
+        startsWithNoCase(value, "file://")) {
+        return true;
+    }
+    const bool drivePath = value.size() >= 3 &&
+        ((value[0] >= 'a' && value[0] <= 'z') ||
+         (value[0] >= 'A' && value[0] <= 'Z')) &&
+        value[1] == ':' && (value[2] == '\\' || value[2] == '/');
+    const bool uncPath = value.size() >= 3 && value[0] == '\\' && value[1] == '\\';
+    return drivePath || uncPath;
+}
+
+void rememberTrack(TrackDescriptor descriptor) {
+    std::lock_guard<std::mutex> guard(g_tracksMutex);
+    const std::string key = descriptor.sessionId;
+    const bool isNew = g_tracks.find(key) == g_tracks.end();
+    g_tracks[key] = std::move(descriptor);
+    if (isNew) g_trackOrder.push_back(key);
+    while (g_trackOrder.size() > kMaxRememberedTracks) {
+        const std::string oldest = g_trackOrder.front();
+        g_trackOrder.pop_front();
+        g_tracks.erase(oldest);
+    }
+}
+
+void updateStartPosition(const std::string& sessionId, double seconds) {
+    std::lock_guard<std::mutex> guard(g_tracksMutex);
+    const auto found = g_tracks.find(sessionId);
+    if (found != g_tracks.end()) found->second.startPositionSeconds = std::max(0.0, seconds);
+}
+
+bool currentNowPlayingSession(std::string& sessionId) {
+    auto playback = playback_control::get();
+    metadb_handle_ptr item;
+    if (!playback->get_now_playing(item)) return false;
+    return extractSessionId(item->get_path(), sessionId);
+}
+
+bool nowPlayingMatches(const std::string& sessionId) {
+    std::string current;
+    return currentNowPlayingSession(current) && current == sessionId;
+}
+
+bool validateStateAction(const MainAction& action) {
+    if (action.kind == MainActionKind::StopSession) return true;
+    std::lock_guard<std::mutex> guard(g_stateMutex);
+    if (g_state.sessionId != action.sessionId || g_state.revision != action.revision) {
+        return false;
+    }
+    switch (action.kind) {
+    case MainActionKind::Start:
+        return g_state.loaded && g_state.playing && !g_state.paused && !g_state.released;
+    case MainActionKind::Pause:
+        return g_state.playing && g_state.paused && !g_state.released;
+    case MainActionKind::Resume:
+        return g_state.playing && !g_state.paused && !g_state.released;
+    case MainActionKind::Seek:
+        return g_state.loaded && !g_state.released;
+    case MainActionKind::ReleaseAfterPause:
+        return g_state.playing && g_state.paused && g_state.released;
+    case MainActionKind::StopSession:
+        return true;
+    }
+    return false;
+}
+
+void startTrackOnMainThread(const MainAction& action) {
+    if (!validateStateAction(action)) return;
+    updateStartPosition(action.sessionId, action.positionSeconds);
+    const std::string path = makeBridgePath(action.sessionId);
+
+    try {
+        auto playlists = playlist_manager::get();
+        t_size count = playlists->activeplaylist_get_item_count();
+        pfc::bit_array_bittable staleBridgeItems(count);
+        bool hasStaleBridgeItems = false;
+        for (t_size i = 0; i < count; ++i) {
+            metadb_handle_ptr item;
+            if (!playlists->activeplaylist_get_item_handle(item, i)) continue;
+            if (isBridgePath(item->get_path()) &&
+                stricmp_utf8(item->get_path(), path.c_str()) != 0) {
+                staleBridgeItems.set(i, true);
+                hasStaleBridgeItems = true;
+            }
+        }
+        if (hasStaleBridgeItems) {
+            playlists->activeplaylist_remove_items(staleBridgeItems);
+            count = playlists->activeplaylist_get_item_count();
+        }
+        for (t_size i = 0; i < count; ++i) {
+            metadb_handle_ptr item;
+            if (playlists->activeplaylist_get_item_handle(item, i) &&
+                stricmp_utf8(item->get_path(), path.c_str()) == 0) {
+                playlists->activeplaylist_execute_default_action(i);
+                logSession("NCM Bridge v2: resumed session ", action.sessionId);
+                return;
+            }
+        }
+
+        pfc::list_t<const char*> locations;
+        locations.add_item(path.c_str());
+        if (playlists->activeplaylist_add_locations(
+                locations, true, core_api::get_main_window())) {
+            const t_size newCount = playlists->activeplaylist_get_item_count();
+            if (newCount > 0) {
+                playlists->activeplaylist_execute_default_action(newCount - 1);
+                logSession("NCM Bridge v2: started session ", action.sessionId);
+            }
+        }
+    } catch (const std::exception& e) {
+        pfc::string8 message;
+        message << "NCM Bridge v2: cannot start source stream: " << e.what();
+        console::print(message);
+    }
+}
+
+class PlaybackActionCallback : public main_thread_callback {
+public:
+    explicit PlaybackActionCallback(MainAction action) : m_action(std::move(action)) {}
+
+    void callback_run() override {
+        auto playback = playback_control::get();
+        switch (m_action.kind) {
+        case MainActionKind::Start:
+            startTrackOnMainThread(m_action);
+            break;
+        case MainActionKind::Pause:
+            if (validateStateAction(m_action) && nowPlayingMatches(m_action.sessionId) &&
+                playback->is_playing()) {
+                const double actualPosition = playback->playback_get_position();
+                {
+                    std::lock_guard<std::mutex> guard(g_stateMutex);
+                    if (g_state.sessionId == m_action.sessionId &&
+                        g_state.revision == m_action.revision && g_state.paused) {
+                        g_state.positionSeconds = std::max(0.0, actualPosition);
+                    }
+                }
+                updateStartPosition(m_action.sessionId, actualPosition);
+                logSessionPosition("NCM Bridge v2: captured pause position for session ",
+                    m_action.sessionId, actualPosition);
+                // Persist the exact position before asking the output chain to
+                // pause. Some exclusive-mode drivers do not return from the
+                // pause transition immediately; saving first keeps the later
+                // five-second release and reopen independent of that latency.
+                if (!playback->is_paused()) playback->pause(true);
+            }
+            break;
+        case MainActionKind::Resume:
+            if (!validateStateAction(m_action)) break;
+            if (nowPlayingMatches(m_action.sessionId) && playback->is_playing()) {
+                if (playback->is_paused()) playback->pause(false);
+            } else {
+                startTrackOnMainThread(MainAction{
+                    MainActionKind::Start, m_action.sessionId,
+                    m_action.revision, m_action.positionSeconds});
+            }
+            break;
+        case MainActionKind::Seek:
+            if (validateStateAction(m_action) && nowPlayingMatches(m_action.sessionId) &&
+                playback->playback_can_seek()) {
+                playback->playback_seek(m_action.positionSeconds);
+            }
+            break;
+        case MainActionKind::ReleaseAfterPause:
+            if (validateStateAction(m_action) && nowPlayingMatches(m_action.sessionId) &&
+                playback->is_playing()) {
+                playback->stop();
+                logSession("NCM Bridge v2: released output after pause for session ",
+                    m_action.sessionId);
+            }
+            break;
+        case MainActionKind::StopSession:
+            if (nowPlayingMatches(m_action.sessionId) && playback->is_playing()) {
+                playback->stop();
+            }
+            break;
+        }
+    }
+
+private:
+    MainAction m_action;
+};
+
+void queueMainAction(MainAction action) {
+    if (g_stopping.load()) return;
     main_thread_callback_manager::get()->add_callback(
-        new service_impl_t<StartLiveInputCallback>());
+        new service_impl_t<PlaybackActionCallback>(std::move(action)));
+}
+
+bool parseNumber(const std::string& text, double& value) {
+    if (text.empty()) {
+        value = 0;
+        return true;
+    }
+    char* end = nullptr;
+    const double parsed = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || *end != '\0' || !std::isfinite(parsed)) return false;
+    value = parsed;
+    return true;
+}
+
+int hexValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool percentDecode(const std::string& input, std::string& output) {
+    output.clear();
+    output.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] != '%') {
+            output.push_back(input[i]);
+            continue;
+        }
+        if (i + 2 >= input.size()) return false;
+        const int high = hexValue(input[i + 1]);
+        const int low = hexValue(input[i + 2]);
+        if (high < 0 || low < 0) return false;
+        output.push_back(static_cast<char>((high << 4) | low));
+        i += 2;
+    }
+    return true;
+}
+
+bool splitProtocolFields(const std::string& payload, std::vector<std::string>& fields) {
+    fields.clear();
+    size_t offset = 0;
+    for (;;) {
+        const size_t tab = payload.find('\t', offset);
+        const std::string encoded = payload.substr(offset,
+            tab == std::string::npos ? std::string::npos : tab - offset);
+        std::string decoded;
+        if (!percentDecode(encoded, decoded)) return false;
+        fields.emplace_back(std::move(decoded));
+        if (tab == std::string::npos) return true;
+        offset = tab + 1;
+    }
+}
+
+void handleLoad(const std::vector<std::string>& fields) {
+    if (fields.size() < 9 || !validSessionId(fields[1]) || !validSource(fields[2])) return;
+    double durationMs = 0;
+    if (!parseNumber(fields[7], durationMs)) return;
+
+    TrackDescriptor descriptor;
+    descriptor.sessionId = fields[1];
+    descriptor.source = fields[2];
+    descriptor.format = fields[3];
+    descriptor.title = fields[4];
+    descriptor.artist = fields[5];
+    descriptor.album = fields[6];
+    descriptor.durationSeconds = std::max(0.0, durationMs / 1000.0);
+    descriptor.playId = fields[8];
+    rememberTrack(descriptor);
+
+    std::string oldSession;
+    {
+        std::lock_guard<std::mutex> guard(g_stateMutex);
+        oldSession = g_state.sessionId;
+        ++g_state.revision;
+        g_state.sessionId = descriptor.sessionId;
+        g_state.loaded = true;
+        g_state.playing = false;
+        g_state.paused = false;
+        g_state.released = true;
+        g_state.timerArmed = false;
+        g_state.positionSeconds = 0;
+    }
+    g_stateCv.notify_all();
+    // LOAD is observed before NetEase performs its native call. Claim mute
+    // ownership immediately so the new native audio session cannot leak while
+    // PLAY and the foobar2000 start callback are still in flight.
+    g_shouldMuteCloudMusic.store(true);
+    if (!oldSession.empty() && oldSession != descriptor.sessionId) {
+        queueMainAction(MainAction{MainActionKind::StopSession, oldSession, 0, 0});
+    }
+    logSession("NCM Bridge v2: loaded session ", descriptor.sessionId);
+}
+
+void handlePlay(const std::vector<std::string>& fields) {
+    if (fields.size() < 3) return;
+    double positionMs = 0;
+    if (!parseNumber(fields[2], positionMs)) return;
+    const double positionSeconds = std::max(0.0, positionMs / 1000.0);
+    double targetPositionSeconds = positionSeconds;
+    bool resumingReleasedPause = false;
+    MainAction action;
+    {
+        std::lock_guard<std::mutex> guard(g_stateMutex);
+        if (!g_state.loaded || g_state.sessionId != fields[1]) return;
+        // After the pause hold expires, foobar2000 has already captured its
+        // exact decoder position before stopping. NetEase's shadow-player
+        // progress can lag behind that point, so do not let the next PLAY
+        // overwrite the more accurate saved position. Explicit SEEK updates
+        // g_state.positionSeconds and is therefore still honored here.
+        resumingReleasedPause = g_state.released && g_state.playing && g_state.paused;
+        if (resumingReleasedPause) targetPositionSeconds = g_state.positionSeconds;
+        const bool needsRestart = g_state.released || !g_state.playing;
+        g_state.playing = true;
+        g_state.paused = false;
+        g_state.released = false;
+        g_state.timerArmed = false;
+        g_state.positionSeconds = targetPositionSeconds;
+        ++g_state.revision;
+        action = MainAction{
+            needsRestart ? MainActionKind::Start : MainActionKind::Resume,
+            g_state.sessionId, g_state.revision, targetPositionSeconds};
+    }
+    updateStartPosition(action.sessionId, action.positionSeconds);
+    if (resumingReleasedPause) {
+        logSessionPosition("NCM Bridge v2: reopening paused session ",
+            action.sessionId, action.positionSeconds);
+    }
+    g_stateCv.notify_all();
+    g_shouldMuteCloudMusic.store(true);
+    queueMainAction(std::move(action));
+}
+
+void handlePause(const std::vector<std::string>& fields) {
+    if (fields.size() < 4) return;
+    double positionMs = 0;
+    double holdMsValue = kDefaultPauseHoldMs;
+    if (!parseNumber(fields[2], positionMs) || !parseNumber(fields[3], holdMsValue)) return;
+    const unsigned holdMs = static_cast<unsigned>(std::max(0.0,
+        std::min<double>(kMaxPauseHoldMs, holdMsValue)));
+
+    MainAction action;
+    {
+        std::lock_guard<std::mutex> guard(g_stateMutex);
+        if (!g_state.loaded || !g_state.playing || g_state.sessionId != fields[1]) return;
+        g_state.positionSeconds = std::max(0.0, positionMs / 1000.0);
+        if (g_state.paused) return; // Duplicate native/direct pause event must not extend the hold.
+        g_state.paused = true;
+        g_state.timerArmed = true;
+        g_state.releaseDeadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(holdMs);
+        ++g_state.revision;
+        action = MainAction{MainActionKind::Pause, g_state.sessionId,
+            g_state.revision, g_state.positionSeconds};
+    }
+    g_stateCv.notify_all();
+    queueMainAction(std::move(action));
+}
+
+void handleSeek(const std::vector<std::string>& fields) {
+    if (fields.size() < 3) return;
+    double positionMs = 0;
+    if (!parseNumber(fields[2], positionMs)) return;
+    MainAction action;
+    bool queue = false;
+    {
+        std::lock_guard<std::mutex> guard(g_stateMutex);
+        if (!g_state.loaded || g_state.sessionId != fields[1]) return;
+        g_state.positionSeconds = std::max(0.0, positionMs / 1000.0);
+        updateStartPosition(g_state.sessionId, g_state.positionSeconds);
+        if (!g_state.released) {
+            action = MainAction{MainActionKind::Seek, g_state.sessionId,
+                g_state.revision, g_state.positionSeconds};
+            queue = true;
+        }
+    }
+    if (queue) queueMainAction(std::move(action));
+}
+
+void handleStop(const std::vector<std::string>& fields) {
+    if (fields.size() < 2) return;
+    std::string sessionId;
+    {
+        std::lock_guard<std::mutex> guard(g_stateMutex);
+        if (g_state.sessionId != fields[1]) return;
+        sessionId = g_state.sessionId;
+        ++g_state.revision;
+        g_state.playing = false;
+        g_state.paused = false;
+        g_state.released = true;
+        g_state.timerArmed = false;
+    }
+    g_stateCv.notify_all();
+    // STOP keeps the source loaded and keeps NetEase muted. A later PLAY can
+    // restart this session, and an end -> load transition has no unmute gap.
+    g_shouldMuteCloudMusic.store(true);
+    queueMainAction(MainAction{MainActionKind::StopSession, sessionId, 0, 0});
+}
+
+void handleClear(const std::vector<std::string>& fields) {
+    if (fields.size() < 2) return;
+    std::string sessionId;
+    {
+        std::lock_guard<std::mutex> guard(g_stateMutex);
+        if (g_state.sessionId != fields[1]) return;
+        sessionId = g_state.sessionId;
+        const uint64_t nextRevision = g_state.revision + 1;
+        g_state = PlaybackState{};
+        g_state.revision = nextRevision;
+    }
+    g_stateCv.notify_all();
+    g_shouldMuteCloudMusic.store(false);
+    queueMainAction(MainAction{MainActionKind::StopSession, sessionId, 0, 0});
+}
+
+void processTextFrame(const uint8_t* payload, size_t bytes) {
+    if (bytes == 0 || bytes > kMaxTextFrameBytes) return;
+    std::vector<std::string> fields;
+    if (!splitProtocolFields(
+            std::string(reinterpret_cast<const char*>(payload), bytes), fields) ||
+        fields.empty()) {
+        return;
+    }
+    if (fields[0] == "HELLO") return;
+    if (fields[0] == "LOAD") handleLoad(fields);
+    else if (fields[0] == "PLAY") handlePlay(fields);
+    else if (fields[0] == "PAUSE") handlePause(fields);
+    else if (fields[0] == "SEEK") handleSeek(fields);
+    else if (fields[0] == "STOP") handleStop(fields);
+    else if (fields[0] == "CLEAR") handleClear(fields);
+}
+
+void handleClientDisconnected() {
+    std::string sessionId;
+    {
+        std::lock_guard<std::mutex> guard(g_stateMutex);
+        sessionId = g_state.sessionId;
+        ++g_state.revision;
+        g_state.loaded = false;
+        g_state.playing = false;
+        g_state.paused = false;
+        g_state.released = true;
+        g_state.timerArmed = false;
+        g_state.sessionId.clear();
+    }
+    g_stateCv.notify_all();
+    g_shouldMuteCloudMusic.store(false);
+    if (!sessionId.empty()) {
+        queueMainAction(MainAction{MainActionKind::StopSession, sessionId, 0, 0});
+    }
+}
+
+void pauseTimerMain() {
+    std::unique_lock<std::mutex> lock(g_stateMutex);
+    while (!g_stopping.load()) {
+        if (!g_state.timerArmed) {
+            g_stateCv.wait(lock, [] { return g_stopping.load() || g_state.timerArmed; });
+            continue;
+        }
+        const auto deadline = g_state.releaseDeadline;
+        const uint64_t revision = g_state.revision;
+        const std::string sessionId = g_state.sessionId;
+        const bool changed = g_stateCv.wait_until(lock, deadline, [&] {
+            return g_stopping.load() || !g_state.timerArmed ||
+                g_state.revision != revision || g_state.sessionId != sessionId;
+        });
+        if (changed || g_stopping.load()) continue;
+        if (!g_state.paused || g_state.released) {
+            g_state.timerArmed = false;
+            continue;
+        }
+        g_state.timerArmed = false;
+        g_state.released = true;
+        const MainAction action{MainActionKind::ReleaseAfterPause,
+            sessionId, revision, g_state.positionSeconds};
+        lock.unlock();
+        queueMainAction(action);
+        lock.lock();
+    }
 }
 
 bool recvExact(SOCKET socket, void* output, size_t bytes) {
@@ -136,14 +643,10 @@ done:
 std::string base64(const std::vector<uint8_t>& input) {
     DWORD chars = 0;
     if (!CryptBinaryToStringA(input.data(), static_cast<DWORD>(input.size()),
-            CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &chars)) {
-        return {};
-    }
+            CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &chars)) return {};
     std::string output(chars, '\0');
     if (!CryptBinaryToStringA(input.data(), static_cast<DWORD>(input.size()),
-            CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, output.data(), &chars)) {
-        return {};
-    }
+            CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, output.data(), &chars)) return {};
     if (!output.empty() && output.back() == '\0') output.pop_back();
     return output;
 }
@@ -158,7 +661,8 @@ bool handshake(SOCKET socket) {
         request.append(buffer, amount);
     }
 
-    const std::string expectedPath = std::string("GET /ncm-foobar/v1?token=") + kProtocolMarker + " ";
+    const std::string expectedPath = std::string("GET /ncm-foobar/v2?token=") +
+        kProtocolMarker + " ";
     if (request.rfind(expectedPath, 0) != 0) return false;
     const std::string key = headerValue(request, "Sec-WebSocket-Key");
     if (key.empty()) return false;
@@ -214,7 +718,7 @@ bool receiveFrame(SOCKET socket) {
         bytes = 0;
         for (uint8_t value : extended) bytes = (bytes << 8) | value;
     }
-    if (bytes > 4 * 1024 * 1024) return false;
+    if (bytes > kMaxTextFrameBytes) return false;
 
     uint8_t mask[4];
     if (!recvExact(socket, mask, sizeof(mask))) return false;
@@ -227,7 +731,7 @@ bool receiveFrame(SOCKET socket) {
         return false;
     }
     if (opcode == 0x9) return sendFrame(socket, 0xA, payload.data(), payload.size());
-    if (opcode == 0x2) pcmQueue().push(payload.data(), payload.size());
+    if (opcode == 0x1) processTextFrame(payload.data(), payload.size());
     return true;
 }
 
@@ -306,44 +810,52 @@ void restoreCloudMusicSessions(std::vector<MutedSession>& muted) {
 void serverMain() {
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
-        console::print("NCM PCM Bridge: WSAStartup failed");
+        logLine("NCM Bridge v2: WSAStartup failed");
         return;
     }
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(comResult)) {
-        pfc::string8 message;
-        message << "NCM PCM Bridge: COM initialization failed (HRESULT 0x"
-                << pfc::format_hex(static_cast<t_uint32>(comResult), 8) << ")";
-        console::print(message);
         WSACleanup();
         return;
     }
 
-    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listener == INVALID_SOCKET) {
-        WSACleanup();
-        CoUninitialize();
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> guard(g_socketMutex);
-        g_listenSocket = listener;
-    }
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(kWebSocketPort);
     inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
-    BOOL exclusive = TRUE;
-    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-        reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+    SOCKET listener = INVALID_SOCKET;
+    bool loggedBindRetry = false;
+    while (!g_stopping.load()) {
+        listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) break;
+        {
+            std::lock_guard<std::mutex> guard(g_socketMutex);
+            g_listenSocket = listener;
+        }
+        BOOL exclusive = TRUE;
+        setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+            reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
 
-    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
-        listen(listener, 1) == SOCKET_ERROR) {
-        pfc::string8 message;
-        message << "NCM PCM Bridge: cannot listen on 127.0.0.1:"
-                << kWebSocketPort << " (error " << WSAGetLastError() << ")";
-        console::print(message);
+        if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != SOCKET_ERROR &&
+            listen(listener, 1) != SOCKET_ERROR) {
+            break;
+        }
+        const int bindError = WSAGetLastError();
         closesocket(listener);
+        listener = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> guard(g_socketMutex);
+            g_listenSocket = INVALID_SOCKET;
+        }
+        if (bindError != WSAEADDRINUSE && bindError != WSAEACCES) break;
+        if (!loggedBindRetry) {
+            logLine("NCM Bridge v2: port 37391 busy, waiting to retry");
+            loggedBindRetry = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    if (listener == INVALID_SOCKET || g_stopping.load()) {
+        if (listener != INVALID_SOCKET) closesocket(listener);
         {
             std::lock_guard<std::mutex> guard(g_socketMutex);
             g_listenSocket = INVALID_SOCKET;
@@ -352,16 +864,13 @@ void serverMain() {
         CoUninitialize();
         return;
     }
-    pfc::string8 listenMessage;
-    listenMessage << "NCM PCM Bridge: listening on 127.0.0.1:" << kWebSocketPort;
-    console::print(listenMessage);
+    logLine("NCM Bridge v2: listening on 127.0.0.1:37391");
 
     while (!g_stopping.load()) {
         fd_set readSet;
         FD_ZERO(&readSet);
         FD_SET(listener, &readSet);
         timeval timeout{};
-        timeout.tv_sec = 0;
         timeout.tv_usec = 500000;
         const int ready = select(0, &readSet, nullptr, nullptr, &timeout);
         if (ready == 0) continue;
@@ -370,41 +879,40 @@ void serverMain() {
             continue;
         }
         SOCKET client = accept(listener, nullptr, nullptr);
-        if (client == INVALID_SOCKET) {
-            if (g_stopping.load()) break;
-            continue;
-        }
+        if (client == INVALID_SOCKET) continue;
         {
             std::lock_guard<std::mutex> guard(g_socketMutex);
             g_clientSocket = client;
         }
-        DWORD receiveTimeoutMs = 5000;
-        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
-            reinterpret_cast<const char*>(&receiveTimeoutMs), sizeof(receiveTimeoutMs));
-        if (handshake(client)) {
-            receiveTimeoutMs = 0;
-            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
-                reinterpret_cast<const char*>(&receiveTimeoutMs), sizeof(receiveTimeoutMs));
-            std::vector<MutedSession> muted;
-            pcmQueue().reset();
-            pcmQueue().setClientConnected(true);
-            muteCloudMusicSessions(muted);
-            queueStartLiveInput();
-            console::print("NCM PCM Bridge: BetterNCM connected; CloudMusic session muted");
 
-            auto lastMuteScan = std::chrono::steady_clock::now();
-            while (!g_stopping.load() && receiveFrame(client)) {
+        if (handshake(client)) {
+            std::vector<MutedSession> muted;
+            auto lastMuteScan = std::chrono::steady_clock::time_point{};
+            logLine("NCM Bridge v2: BetterNCM connected");
+            bool connected = true;
+            while (!g_stopping.load() && connected) {
+                fd_set clientRead;
+                FD_ZERO(&clientRead);
+                FD_SET(client, &clientRead);
+                timeval clientTimeout{};
+                clientTimeout.tv_usec = 250000;
+                const int clientReady = select(0, &clientRead, nullptr, nullptr, &clientTimeout);
+                if (clientReady == SOCKET_ERROR) break;
+                if (clientReady > 0) connected = receiveFrame(client);
+
                 const auto now = std::chrono::steady_clock::now();
-                if (now - lastMuteScan >= std::chrono::seconds(1)) {
-                    muteCloudMusicSessions(muted);
-                    lastMuteScan = now;
+                if (g_shouldMuteCloudMusic.load()) {
+                    if (now - lastMuteScan >= std::chrono::milliseconds(250)) {
+                        muteCloudMusicSessions(muted);
+                        lastMuteScan = now;
+                    }
+                } else if (!muted.empty()) {
+                    restoreCloudMusicSessions(muted);
                 }
             }
-
-            pcmQueue().setClientConnected(false);
-            pcmQueue().reset();
+            handleClientDisconnected();
             restoreCloudMusicSessions(muted);
-            console::print("NCM PCM Bridge: BetterNCM disconnected; CloudMusic mute restored");
+            logLine("NCM Bridge v2: BetterNCM disconnected");
         }
         shutdown(client, SD_BOTH);
         closesocket(client);
@@ -425,97 +933,51 @@ void serverMain() {
 
 } // namespace
 
-void PcmQueue::push(const uint8_t* data, size_t bytes) {
-    bytes -= bytes % kBytesPerFrame;
-    if (bytes == 0) return;
-    std::vector<uint8_t> packet(data, data + bytes);
-    {
-        std::lock_guard<std::mutex> guard(m_mutex);
-        if (bytes > kMaxQueuedBytes) {
-            packet.erase(packet.begin(), packet.end() - kMaxQueuedBytes);
-            bytes = packet.size();
-        }
-        while (!m_packets.empty() && m_queuedBytes + bytes > kMaxQueuedBytes) {
-            m_queuedBytes -= m_packets.front().size();
-            m_packets.pop_front();
-            m_dropped.fetch_add(1);
-        }
-        m_queuedBytes += bytes;
-        m_packets.emplace_back(std::move(packet));
-        m_received.fetch_add(1);
+bool isBridgePath(const char* path) noexcept {
+    return path != nullptr &&
+        _strnicmp(path, kBridgePathPrefix, std::strlen(kBridgePathPrefix)) == 0;
+}
+
+bool extractSessionId(const char* path, std::string& sessionId) {
+    sessionId.clear();
+    if (!isBridgePath(path)) return false;
+    const char* cursor = path + std::strlen(kBridgePathPrefix);
+    while (*cursor && *cursor != '?' && *cursor != '#' && *cursor != '/') {
+        sessionId.push_back(*cursor++);
+        if (sessionId.size() > 128) return false;
     }
-    m_cv.notify_one();
+    return validSessionId(sessionId);
 }
 
-bool PcmQueue::pop(std::vector<uint8_t>& out, abort_callback& abort) {
-    std::unique_lock<std::mutex> lock(m_mutex);
-    for (;;) {
-        if (abort.is_aborting()) abort.check();
-
-        if (!m_connected.load() && m_packets.empty()) return false;
-
-        // foobar2000's decoder thread reads ahead. Starting it from an empty
-        // live queue makes normal 10-30 ms callback jitter look like an
-        // underrun. Build a generous real-PCM cushion once, then never fabricate
-        // silence between two NCM packets: blocking preserves sample
-        // continuity and lets foobar2000's own output buffer absorb jitter.
-        if (!m_prefilled) {
-            if (m_queuedBytes >= kPrefillBytes) {
-                m_prefilled = true;
-            } else {
-                m_cv.wait_for(lock, std::chrono::milliseconds(20));
-                continue;
-            }
-        }
-
-        if (!m_packets.empty()) {
-            out = std::move(m_packets.front());
-            m_queuedBytes -= out.size();
-            m_packets.pop_front();
-            return true;
-        }
-
-        m_cv.wait_for(lock, std::chrono::milliseconds(20));
-    }
+std::string makeBridgePath(const std::string& sessionId) {
+    return std::string(kBridgePathPrefix) + sessionId;
 }
 
-void PcmQueue::reset() {
-    std::lock_guard<std::mutex> guard(m_mutex);
-    m_packets.clear();
-    m_queuedBytes = 0;
-    m_prefilled = false;
-    m_cv.notify_all();
-}
-
-void PcmQueue::setClientConnected(bool connected) {
-    m_connected.store(connected);
-    m_cv.notify_all();
-}
-bool PcmQueue::clientConnected() const noexcept { return m_connected.load(); }
-uint64_t PcmQueue::packetsReceived() const noexcept { return m_received.load(); }
-uint64_t PcmQueue::packetsDropped() const noexcept { return m_dropped.load(); }
-
-PcmQueue& pcmQueue() {
-    static PcmQueue instance;
-    return instance;
+bool getTrackDescriptor(const std::string& sessionId, TrackDescriptor& descriptor) {
+    std::lock_guard<std::mutex> guard(g_tracksMutex);
+    const auto found = g_tracks.find(sessionId);
+    if (found == g_tracks.end()) return false;
+    descriptor = found->second;
+    return true;
 }
 
 void startServer() {
     if (g_serverThread.joinable()) return;
     g_stopping.store(false);
+    g_pauseTimerThread = std::thread(pauseTimerMain);
     g_serverThread = std::thread(serverMain);
 }
 
 void stopServer() {
     g_stopping.store(true);
+    g_stateCv.notify_all();
     {
         std::lock_guard<std::mutex> guard(g_socketMutex);
         if (g_clientSocket != INVALID_SOCKET) shutdown(g_clientSocket, SD_BOTH);
         if (g_listenSocket != INVALID_SOCKET) shutdown(g_listenSocket, SD_BOTH);
     }
     if (g_serverThread.joinable()) g_serverThread.join();
-    pcmQueue().setClientConnected(false);
-    pcmQueue().reset();
+    if (g_pauseTimerThread.joinable()) g_pauseTimerThread.join();
 }
 
 } // namespace ncmbridge
