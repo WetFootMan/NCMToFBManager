@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<WindowsPerformanceRecorder Version="1.0" Company="FiosLivetube-NCMtoFB">
+  <Profiles>
+    <!-- Fixed-size circular buffers keep a rare-event capture bounded. -->
+    <SystemCollector Id="FiosSystemCollector" Name="Fios audio system collector">
+      <BufferSize Value="128" />
+      <Buffers Value="256" />
+    </SystemCollector>
+    <EventCollector Id="FiosEventCollector" Name="Fios audio event collector">
+      <BufferSize Value="128" />
+      <Buffers Value="128" />
+    </EventCollector>
+
+    <SystemProvider Id="FiosSystemProvider">
+      <Keywords>
+        <Keyword Value="CpuConfig" />
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="ThreadPriority" />
+        <Keyword Value="DPC" />
+        <Keyword Value="Interrupt" />
+        <Keyword Value="WDFDPC" />
+        <Keyword Value="WDFInterrupt" />
+      </Keywords>
+    </SystemProvider>
+
+    <EventProvider Id="AudioEngine"
+                   Name="A6A00EFD-21F2-4A99-807E-9B3BF1D90285"
+                   Level="3">
+      <Keywords><Keyword Value="0xffff" /></Keywords>
+    </EventProvider>
+    <EventProvider Id="WindowsAudio"
+                   Name="AE4BD3BE-F36F-45B6-8D21-BDD6FB832853"
+                   Level="5">
+      <Keywords><Keyword Value="0xffffffffffffffff" /></Keywords>
+    </EventProvider>
+    <EventProvider Id="MMCSS"
+                   Name="36008301-E154-466C-ACEC-5F4CBD6B4694"
+                   Level="5">
+      <Keywords><Keyword Value="0xffffffffffffffff" /></Keywords>
+    </EventProvider>
+
+    <Profile Id="FiosAudioDropout.Light.Memory"
+             Name="FiosAudioDropout"
+             Description="Bounded circular trace for short audible dropouts"
+             LoggingMode="Memory"
+             DetailLevel="Light">
+      <Collectors>
+        <SystemCollectorId Value="FiosSystemCollector">
+          <SystemProviderId Value="FiosSystemProvider" />
+        </SystemCollectorId>
+        <EventCollectorId Value="FiosEventCollector">
+          <EventProviders>
+            <EventProviderId Value="AudioEngine" />
+            <EventProviderId Value="WindowsAudio" />
+            <EventProviderId Value="MMCSS" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+    <Profile Id="FiosAudioDropout.Light.File"
+             Name="FiosAudioDropout"
+             Description="Bounded trace for short audible dropouts"
+             LoggingMode="File"
+             DetailLevel="Light"
+             Base="FiosAudioDropout.Light.Memory" />
+  </Profiles>
+</WindowsPerformanceRecorder>

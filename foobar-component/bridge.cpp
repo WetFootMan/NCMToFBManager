@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "stdafx.h"
 #include "bridge.h"
+#include "diagnostics.h"
 
 namespace ncmbridge {
 namespace {
@@ -350,6 +351,12 @@ void handleLoad(const std::vector<std::string>& fields) {
     if (fields.size() > 9) descriptor.soundQuality = fields[9];
     if (fields.size() > 10) descriptor.destLevel = fields[10];
     rememberTrack(descriptor);
+    diagnostics::logEvent("bridge", "load", descriptor.sessionId,
+        {{"duration_seconds", descriptor.durationSeconds}},
+        std::string("soundQuality=") +
+            (descriptor.soundQuality.empty() ? "unreported" : descriptor.soundQuality) +
+            ";destLevel=" +
+            (descriptor.destLevel.empty() ? "unreported" : descriptor.destLevel));
 
     {
         std::lock_guard<std::mutex> guard(g_stateMutex);
@@ -411,6 +418,8 @@ void handlePlay(const std::vector<std::string>& fields) {
             g_state.sessionId, g_state.revision, targetPositionSeconds};
     }
     updateStartPosition(action.sessionId, action.positionSeconds);
+    diagnostics::logEvent("bridge", resumingReleasedPause ? "play_reopen" : "play",
+        action.sessionId, {{"position_seconds", action.positionSeconds}});
     if (resumingReleasedPause) {
         logSessionPosition("NCM Bridge v2: reopening paused session ",
             action.sessionId, action.positionSeconds);
@@ -443,6 +452,9 @@ void handlePause(const std::vector<std::string>& fields) {
             g_state.revision, g_state.positionSeconds};
     }
     g_stateCv.notify_all();
+    diagnostics::logEvent("bridge", "pause", action.sessionId,
+        {{"position_seconds", action.positionSeconds},
+         {"hold_ms", static_cast<double>(holdMs)}});
     queueMainAction(std::move(action));
 }
 
@@ -463,6 +475,8 @@ void handleSeek(const std::vector<std::string>& fields) {
             queue = true;
         }
     }
+    diagnostics::logEvent("bridge", "seek", fields[1],
+        {{"position_seconds", std::max(0.0, positionMs / 1000.0)}});
     if (queue) queueMainAction(std::move(action));
 }
 
@@ -483,6 +497,7 @@ void handleStop(const std::vector<std::string>& fields) {
     // STOP keeps the source loaded and keeps NetEase muted. A later PLAY can
     // restart this session, and an end -> load transition has no unmute gap.
     g_shouldMuteCloudMusic.store(true);
+    diagnostics::logEvent("bridge", "stop", sessionId);
     queueMainAction(MainAction{MainActionKind::StopSession, sessionId, 0, 0});
 }
 
@@ -499,6 +514,7 @@ void handleClear(const std::vector<std::string>& fields) {
     }
     g_stateCv.notify_all();
     g_shouldMuteCloudMusic.store(false);
+    diagnostics::logEvent("bridge", "clear", sessionId);
     queueMainAction(MainAction{MainActionKind::StopSession, sessionId, 0, 0});
 }
 
@@ -534,6 +550,7 @@ void handleClientDisconnected() {
     }
     g_stateCv.notify_all();
     g_shouldMuteCloudMusic.store(false);
+    diagnostics::logEvent("bridge", "client_disconnected", sessionId);
     if (!sessionId.empty()) {
         queueMainAction(MainAction{MainActionKind::StopSession, sessionId, 0, 0});
     }
@@ -562,6 +579,8 @@ void pauseTimerMain() {
         g_state.released = true;
         const MainAction action{MainActionKind::ReleaseAfterPause,
             sessionId, revision, g_state.positionSeconds};
+        diagnostics::logEvent("bridge", "pause_hold_released", sessionId,
+            {{"position_seconds", g_state.positionSeconds}});
         lock.unlock();
         queueMainAction(action);
         lock.lock();
@@ -803,6 +822,9 @@ void muteCloudMusicSessions(std::vector<MutedSession>& muted) {
                 BOOL wasMuted = FALSE;
                 if (SUCCEEDED(volume->GetMute(&wasMuted))) {
                     muted.push_back({volume, identity, wasMuted});
+                    diagnostics::logEvent("audio-session", "cloudmusic_muted", {},
+                        {{"pid", static_cast<double>(pid)},
+                         {"previously_muted", wasMuted ? 1.0 : 0.0}});
                 }
             }
             volume->SetMute(TRUE, nullptr);
@@ -811,10 +833,15 @@ void muteCloudMusicSessions(std::vector<MutedSession>& muted) {
 }
 
 void restoreCloudMusicSessions(std::vector<MutedSession>& muted) {
+    const size_t restored = muted.size();
     for (auto& entry : muted) {
         if (entry.volume) entry.volume->SetMute(entry.wasMuted, nullptr);
     }
     muted.clear();
+    if (restored > 0) {
+        diagnostics::logEvent("audio-session", "cloudmusic_restored", {},
+            {{"session_count", static_cast<double>(restored)}});
+    }
 }
 
 void serverMain() {
@@ -899,6 +926,7 @@ void serverMain() {
             std::vector<MutedSession> muted;
             auto lastMuteScan = std::chrono::steady_clock::time_point{};
             logLine("NCM Bridge v2: BetterNCM connected");
+            diagnostics::logEvent("bridge", "client_connected");
             bool connected = true;
             while (!g_stopping.load() && connected) {
                 fd_set clientRead;

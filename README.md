@@ -46,6 +46,12 @@
 
 网易云内部接口不是公开稳定 API。其他网易云版本可能可用，但不能视为已经验证。
 
+## 0.2.2 短暂断音诊断（开发中）
+
+针对“foobar2000 波形连续，但实际声音偶发中断不到一秒”的问题，0.2.2 开发版加入了默认关闭的跨层诊断。使用 0.2.2 诊断组件重启 foobar2000 后，双击 `tools\capture-audio-dropout.cmd`；听到断音时立即在抓取窗口按 Enter，即可在 `%LOCALAPPDATA%\FiosLivetube-NCMtoFB\diagnostics\captures` 生成诊断 ZIP。
+
+抓取器不会保存 PCM 音频、歌曲内容或网易云的带签名资源 URL。完整使用方法、诊断包字段与判读规则见 [`docs/audio-dropout-diagnostics.md`](docs/audio-dropout-diagnostics.md)。
+
 ## 组成
 
 - `betterncm-plugin/`：观察网易云 `audioplayer.load/play/pause/seek/stop`，发送曲目源、元数据和控制命令。

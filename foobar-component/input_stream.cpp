@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "stdafx.h"
 #include "bridge.h"
+#include "diagnostics.h"
 #include "ncm_master_ai.h"
 
 class input_ncm_stream_bridge final : public input_stubs {
@@ -12,6 +13,7 @@ public:
             !ncmbridge::getTrackDescriptor(m_sessionId, m_descriptor)) {
             throw exception_io_unsupported_format();
         }
+        m_decodeTimeline.reset(m_sessionId);
     }
 
     void get_info(file_info& info, abort_callback& abort) {
@@ -66,6 +68,9 @@ public:
             console::print(message);
         }
         m_masterBaseSeconds = m_descriptor.startPositionSeconds;
+        m_decodeTimeline.reset(m_sessionId);
+        ncmbridge::diagnostics::logEvent("decoder", "initialize", m_sessionId,
+            {{"start_seconds", m_descriptor.startPositionSeconds}});
         if (m_descriptor.isMasterQuality()) {
             std::string reason;
             m_master = ncmbridge::MasterAiProcessor::create(reason);
@@ -82,8 +87,11 @@ public:
     }
 
     bool decode_run(audio_chunk& chunk, abort_callback& abort) {
-        if (m_masterActive) return decodeRunMaster(chunk, abort);
-        return decodeRunSource(chunk, abort);
+        const bool result = m_masterActive
+            ? decodeRunMaster(chunk, abort) : decodeRunSource(chunk, abort);
+        if (result) m_decodeTimeline.noteChunk(chunk);
+        else m_decodeTimeline.end("decoder_eof");
+        return result;
     }
 
     void decode_seek(double seconds, abort_callback& abort) {
@@ -91,6 +99,8 @@ public:
             throw exception_io_object_not_seekable();
         }
         m_decoder->seek(seconds, abort);
+        ncmbridge::diagnostics::logEvent("decoder", "seek", m_sessionId,
+            {{"seconds", seconds}});
         if (m_masterActive) {
             clearMasterBuffers();
             m_masterBaseSeconds = seconds;
@@ -488,6 +498,7 @@ private:
     bool m_masterActive = false;
     bool m_masterFinalized = false;
     bool m_masterFinished = false;
+    ncmbridge::diagnostics::AudioTimeline m_decodeTimeline{"decoder", false};
 };
 
 static input_singletrack_factory_t<input_ncm_stream_bridge> g_inputFactory;
