@@ -127,7 +127,7 @@
 
   function replayCurrentState() {
     const current = state.current;
-    if (!current) return;
+    if (!current || !current.sourceReady) return;
     sendLoad(current);
     // A paused shadow player should not reacquire the exclusive device merely
     // because foobar2000 or the WebSocket connection restarted.
@@ -236,6 +236,14 @@
 
   function safePlayingInfo() {
     try {
+      if (betterncm.ncm && typeof betterncm.ncm.getPlayingSong === "function") {
+        const detailed = betterncm.ncm.getPlayingSong();
+        if (detailed && typeof detailed === "object" &&
+            (detailed.data || detailed.track || detailed.originFromTrack ||
+              detailed.resourceName)) {
+          return detailed;
+        }
+      }
       if (betterncm.ncm && typeof betterncm.ncm.getPlaying === "function") {
         return betterncm.ncm.getPlaying() || {};
       }
@@ -292,8 +300,8 @@
     // CloudMusic 3.1.38 does not always include the selected quality in the
     // audioplayer.load payload. Its mini-player still exposes the effective
     // quality as a visible tag next to the playback controls. Only accept the
-    // exact Master label and only near the active play button, so a quality
-    // option elsewhere on the page cannot accidentally enable AI processing.
+    // exact active-quality label and only near the active play button, so a
+    // quality option elsewhere on the page cannot affect source selection.
     const playButton = document.getElementById("btn_pc_minibar_play");
     if (!playButton || typeof playButton.getBoundingClientRect !== "function") return "";
     const playRect = playButton.getBoundingClientRect();
@@ -314,16 +322,56 @@
           element.getAttribute && element.getAttribute("title"),
           element.getAttribute && element.getAttribute("aria-label"),
         ].map(value => firstText(value));
-        if (!labels.some(value => value === "超清母带" || value === "Tag: 超清母带")) continue;
+        const qualityLabels = new Map([
+          ["超清母带", "jymaster"],
+          ["高清臻音", "jyeffect"],
+          ["无损", "lossless"],
+        ]);
+        const matched = labels.map(value => value.replace(/^Tag:\s*/, ""))
+          .map(value => qualityLabels.get(value)).find(Boolean);
+        if (!matched) continue;
         const rect = element.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0 &&
             Math.abs((rect.top + rect.bottom) / 2 -
               (playRect.top + playRect.bottom) / 2) <= 160) {
-          return "jymaster";
+          return matched;
         }
       }
     }
     return "";
+  }
+
+  function playerTransportFromUi() {
+    const playButton = document.getElementById("btn_pc_minibar_play");
+    if (!playButton) return "";
+    const candidates = [playButton];
+    try {
+      candidates.push(...playButton.querySelectorAll(
+        '[title], [aria-label], [class], [data-action]'));
+    } catch (_) {
+      // The root button attributes below are still useful on older clients.
+    }
+    const labels = [];
+    for (const element of candidates) {
+      const className = typeof element.className === "string"
+        ? element.className : "";
+      labels.push(
+        firstText(element.textContent),
+        firstText(element.getAttribute && element.getAttribute("title")),
+        firstText(element.getAttribute && element.getAttribute("aria-label")),
+        firstText(element.getAttribute && element.getAttribute("data-action")),
+        className);
+    }
+    const joined = labels.filter(Boolean).join(" ").toLowerCase();
+    if (joined.includes("pause") || joined.includes("暂停")) return "playing";
+    if (joined.includes("play") || joined.includes("播放")) return "idle";
+    return "";
+  }
+
+  function preservePlayingIntentFromUi(current) {
+    if (!current || playerTransportFromUi() !== "playing") return;
+    current.playing = true;
+    current.paused = false;
   }
 
   function artistText(track) {
@@ -346,6 +394,85 @@
     return match ? match[1].toLowerCase() : "";
   }
 
+  function onlineSongId(playId) {
+    const value = String(playId || "").split("_")[0];
+    return /^\d+$/.test(value) ? value : "";
+  }
+
+  function refreshLevelFor(current) {
+    if (!current || current.sourceKind !== "在线源" || !onlineSongId(current.playId)) return "";
+    const supported = new Set([
+      "jymaster", "jyeffect", "hires", "lossless",
+      "exhigh", "higher", "standard",
+    ]);
+    return [current.destLevel, current.soundQuality]
+      .map(value => String(value || "").toLowerCase())
+      .find(value => supported.has(value)) || "";
+  }
+
+  async function requestFreshOnlineSource(songId, level) {
+    const query = new URLSearchParams({
+      ids: `[${songId}]`,
+      level,
+      encodeType: ["jymaster", "jyeffect", "hires", "lossless"].includes(level)
+        ? "flac" : "mp3",
+      ncmfb: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    });
+    const response = await fetch(
+      `https://music.163.com/api/song/enhance/player/url/v1?${query}`,
+      { credentials: "include", cache: "no-store" });
+    if (!response.ok) throw new Error(`刷新接口 HTTP ${response.status}`);
+    const body = await response.json();
+    const item = body && Array.isArray(body.data) ? body.data[0] : null;
+    if (!item || Number(item.code) !== 200 || !firstText(item.url)) {
+      throw new Error(`刷新接口未返回可播放地址（code=${item && item.code || body && body.code || "unknown"}）`);
+    }
+    const url = firstText(item.url);
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("刷新接口返回了不支持的地址协议");
+    }
+    return { source: url, format: sourceFormat(url, item.type) };
+  }
+
+  async function refreshOnlineSource(current, level) {
+    const songId = onlineSongId(current && current.playId);
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const refreshed = await requestFreshOnlineSource(songId, level);
+        if (state.current !== current) return;
+        current.source = refreshed.source;
+        current.format = refreshed.format || current.format;
+        current.sourceReady = true;
+        preservePlayingIntentFromUi(current);
+        sendLoad(current);
+        if (current.playing && !current.paused) sendPlay(current);
+        setStatus("播放地址已刷新；原始音频流由 foobar2000 解码");
+        log("已刷新在线播放地址", {
+          sessionId: current.sessionId, playId: current.playId,
+          level, format: current.format,
+        });
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+        }
+      }
+    }
+    if (state.current !== current) return;
+    // Keep the previous behavior as a compatibility fallback when the refresh
+    // endpoint is temporarily unavailable. This avoids breaking nonstandard
+    // accounts or private deployments that can still use NCM's original URL.
+    current.sourceReady = true;
+    preservePlayingIntentFromUi(current);
+    sendLoad(current);
+    if (current.playing && !current.paused) sendPlay(current);
+    setStatus("播放地址刷新失败，已回退网易云原地址");
+    warn("刷新在线播放地址失败", { level, error: lastError });
+  }
+
   function eventBelongsToCurrent(playId) {
     const current = state.current;
     if (!current || !playId || !current.playId) return true;
@@ -353,6 +480,13 @@
     const currentId = String(current.playId);
     if (eventId === currentId) return true;
     return eventId.split("_")[0] === currentId.split("_")[0];
+  }
+
+  function sameTrackPlayId(left, right) {
+    if (!left || !right) return false;
+    const leftId = String(left);
+    const rightId = String(right);
+    return leftId === rightId || leftId.split("_")[0] === rightId.split("_")[0];
   }
 
   function captureLoad(args) {
@@ -399,6 +533,16 @@
       nestedTextByKeys(parameters, ["destLevel"]),
       nestedTextByKeys(parameters, ["level"]), playerQuality).toLowerCase();
     const sessionId = `s${Date.now().toString(36)}${(++state.sessionSequence).toString(36)}`;
+    const previous = state.current;
+    // audioplayer.load is also used when NCM replaces the resource underneath
+    // an already-playing item (notably after a quality change). That path does
+    // not reliably emit another audioplayer.play command. Carry the transport
+    // intent across LOAD so the asynchronous URL refresh cannot turn a playing
+    // shadow player into a stopped foobar2000 session.
+    const wasPlaying = !!(previous && previous.playing);
+    const wasPaused = !!(previous && previous.paused);
+    const sameTrack = !!(previous && sameTrackPlayId(previous.playId, playId));
+    if (previous && previous.stopTimer) clearTimeout(previous.stopTimer);
 
     state.current = {
       sessionId,
@@ -412,12 +556,21 @@
       durationMs,
       soundQuality,
       destLevel,
-      positionMs: 0,
-      playing: false,
-      paused: false,
+      positionMs: sameTrack ? previous.positionMs : 0,
+      playing: wasPlaying,
+      paused: wasPlaying && wasPaused,
+      sourceReady: true,
+      stopTimer: 0,
     };
-    sendLoad(state.current);
-    setStatus("已捕获曲目源，等待播放命令");
+    const refreshLevel = refreshLevelFor(state.current);
+    if (refreshLevel) {
+      state.current.sourceReady = false;
+      setStatus("正在准备播放地址…");
+      refreshOnlineSource(state.current, refreshLevel);
+    } else {
+      sendLoad(state.current);
+      setStatus("已捕获曲目源，等待播放命令");
+    }
     log("捕获 audioplayer.load", {
       sessionId, playId, format: state.current.format,
       soundQuality, destLevel, sourceKind: state.current.sourceKind,
@@ -427,16 +580,20 @@
   function markPlay() {
     const current = state.current;
     if (!current) return;
+    if (current.stopTimer) clearTimeout(current.stopTimer);
+    current.stopTimer = 0;
     current.playing = true;
     current.paused = false;
-    sendPlay(current);
+    if (current.sourceReady) sendPlay(current);
   }
 
   function markPause() {
     const current = state.current;
     if (!current || !current.playing) return;
+    if (current.stopTimer) clearTimeout(current.stopTimer);
+    current.stopTimer = 0;
     current.paused = true;
-    sendPause(current);
+    if (current.sourceReady) sendPause(current);
   }
 
   function markSeek(seconds) {
@@ -444,15 +601,30 @@
     const parsed = Number(seconds);
     if (!current || !Number.isFinite(parsed)) return;
     current.positionMs = Math.max(0, parsed * 1000);
-    sendSeek(current);
+    if (current.sourceReady) sendSeek(current);
   }
 
   function markStop() {
     const current = state.current;
     if (!current) return;
-    current.playing = false;
-    current.paused = false;
-    sendStop(current);
+    if (current.stopTimer) clearTimeout(current.stopTimer);
+    // NCM emits an untagged STOP for the outgoing resource during some
+    // LOAD/PLAY transitions. Because it has no playId, applying it immediately
+    // can stop the newly loaded foobar2000 session. Let the mini-player settle,
+    // then use its actual play/pause button as the tie-breaker.
+    current.stopTimer = setTimeout(() => {
+      if (state.current !== current) return;
+      current.stopTimer = 0;
+      if (playerTransportFromUi() === "playing") {
+        current.playing = true;
+        current.paused = false;
+        log("忽略切歌过程中迟到的 STOP", { sessionId: current.sessionId });
+        return;
+      }
+      current.playing = false;
+      current.paused = false;
+      if (current.sourceReady) sendStop(current);
+    }, 200);
   }
 
   function observeChannelCall(command, args) {

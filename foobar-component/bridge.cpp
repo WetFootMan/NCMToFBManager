@@ -351,10 +351,8 @@ void handleLoad(const std::vector<std::string>& fields) {
     if (fields.size() > 10) descriptor.destLevel = fields[10];
     rememberTrack(descriptor);
 
-    std::string oldSession;
     {
         std::lock_guard<std::mutex> guard(g_stateMutex);
-        oldSession = g_state.sessionId;
         ++g_state.revision;
         g_state.sessionId = descriptor.sessionId;
         g_state.loaded = true;
@@ -369,9 +367,10 @@ void handleLoad(const std::vector<std::string>& fields) {
     // ownership immediately so the new native audio session cannot leak while
     // PLAY and the foobar2000 start callback are still in flight.
     g_shouldMuteCloudMusic.store(true);
-    if (!oldSession.empty() && oldSession != descriptor.sessionId) {
-        queueMainAction(MainAction{MainActionKind::StopSession, oldSession, 0, 0});
-    }
+    // Do not stop the old foobar2000 item on LOAD. PLAY follows only after the
+    // BetterNCM side has resolved a usable signed source; keeping the old item
+    // alive until the new Start action avoids manufacturing an audible gap.
+    // Executing the new playlist item below performs the actual hand-off.
     pfc::string8 message;
     message << "NCM Bridge v2: loaded session " << descriptor.sessionId.c_str()
             << " (soundQuality="

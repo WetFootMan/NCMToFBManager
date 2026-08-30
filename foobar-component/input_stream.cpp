@@ -423,6 +423,24 @@ private:
             if (validDecoderExtension(m_descriptor.format)) {
                 decoderHint << "ncm-stream." << m_descriptor.format.c_str();
                 decoderPath = decoderHint.c_str();
+
+                // NetEase can serve FLAC resources with the misleading
+                // Content-Type "audio/mpeg". The generic SDK opener tries that
+                // MIME type before the clean path hint; depending on the
+                // FLAC's leading bytes, the MP3 input either falls back or
+                // reports a corrupted file immediately. Select candidates by
+                // the validated extension only while keeping foobar2000's
+                // seekable HTTP file. If no format was reported, retain the
+                // generic SDK fallback below instead of guessing a decoder.
+                pfc::list_t<input_entry::ptr> decoderEntries;
+                if (!input_entry::g_find_inputs_by_path(
+                        decoderEntries, decoderPath, true)) {
+                    throw exception_io_unsupported_format();
+                }
+                m_decoder ^= input_entry::g_open_from_list(
+                    decoderEntries, input_decoder::class_guid, m_sourceFile,
+                    decoderPath, nullptr, abort);
+                return;
             }
         } else {
             filesystem::g_open_read(m_sourceFile, m_descriptor.source.c_str(), abort);
