@@ -24,6 +24,8 @@
 
 与 0.1.0 相比，0.2.0 不订阅可视化 PCM 回调，不再建立 PCM 环形队列，也不做固定 48 kHz / 16-bit / 双声道转换。组件把 HTTP/HTTPS 地址或普通本地文件交给 `input_entry::g_open_for_decoding`，由 foobar2000 的输入系统选择实际解码器。HTTP/HTTPS 源先通过 foobar2000 的 HTTP 文件系统打开，再以 `ncm-stream.<format>` 作为不含签名查询串的解码提示；网络缓存、Range 请求和 seek 能力仍由 foobar2000 管理。
 
+`get_info()` 直接复制底层输入解码器报告的技术信息，再覆盖网易云提供的标题、歌手和专辑。因而编码、码率、采样率、位深和声道来自实际音源，而不是根据 URL 或网易云格式标签猜测。`decode_run()` 返回底层解码器产生的同一个 `audio_chunk`，不修改采样率、声道布局或样本；首个有效 PCM 块的格式同时作为动态信息报告给 foobar2000。之后是否重采样只取决于用户的 DSP 和输出配置。
+
 ## WebSocket v2 协议
 
 - 地址：`ws://127.0.0.1:37391/ncm-foobar/v2?token=...`

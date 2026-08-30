@@ -13,13 +13,29 @@ public:
         }
     }
 
-    void get_info(file_info& info, abort_callback&) {
+    void get_info(file_info& info, abort_callback& abort) {
+        ensureDecoderOpen(abort);
+
+        // The bridge path is only a control indirection. Technical fields must
+        // come from the decoder that actually opened the NetEase source; using
+        // the format string supplied by NetEase would merely label the item and
+        // leaves bitrate, sample rate, channel layout and bit depth unknown.
+        file_info_impl sourceInfo;
+        m_decoder->get_info(0, sourceInfo, abort);
+        info.copy(sourceInfo);
+
         if (!m_descriptor.title.empty()) info.meta_set("title", m_descriptor.title.c_str());
         if (!m_descriptor.artist.empty()) info.meta_set("artist", m_descriptor.artist.c_str());
         if (!m_descriptor.album.empty()) info.meta_set("album", m_descriptor.album.c_str());
-        if (!m_descriptor.format.empty()) info.info_set("codec", m_descriptor.format.c_str());
-        info.info_set("encoding", "NetEase source decoded by foobar2000");
-        if (m_descriptor.durationSeconds > 0) info.set_length(m_descriptor.durationSeconds);
+        if (info.info_find("codec") == SIZE_MAX && !m_descriptor.format.empty()) {
+            info.info_set("codec", m_descriptor.format.c_str());
+        }
+        if (info.get_length() <= 0 && m_descriptor.durationSeconds > 0) {
+            info.set_length(m_descriptor.durationSeconds);
+        }
+
+        m_infoSampleRate = static_cast<unsigned>(
+            std::max<t_int64>(0, info.info_get_int("samplerate")));
     }
 
     t_filestats2 get_stats2(unsigned, abort_callback&) { return filestats2_invalid; }
@@ -31,30 +47,13 @@ public:
         ncmbridge::TrackDescriptor latest;
         if (ncmbridge::getTrackDescriptor(m_sessionId, latest)) m_descriptor = std::move(latest);
 
-        const bool isHttp = starts_with_i(m_descriptor.source.c_str(), "http://") ||
-            starts_with_i(m_descriptor.source.c_str(), "https://");
-        pfc::string8 decoderHint;
-        const char* decoderPath = m_descriptor.source.c_str();
-
-        // NetEase CDN URLs carry a signed query string. Letting the input
-        // registry inspect that whole URL makes an otherwise valid `.m4a?...`
-        // path miss the MP4/AAC decoder. Open the HTTP resource first, then
-        // select the decoder with a clean extension-only hint. The returned
-        // foobar2000 HTTP file remains seekable through Range requests.
-        if (isHttp) {
-            auto request = http_client::get()->create_request("GET");
-            m_sourceFile = request->run(m_descriptor.source.c_str(), abort);
-            if (validDecoderExtension(m_descriptor.format)) {
-                decoderHint << "ncm-stream." << m_descriptor.format.c_str();
-                decoderPath = decoderHint.c_str();
-            }
-        } else {
-            filesystem::g_open_read(m_sourceFile, m_descriptor.source.c_str(), abort);
-        }
-
-        input_entry::g_open_for_decoding(
-            m_decoder, m_sourceFile, decoderPath, abort, isHttp);
+        ensureDecoderOpen(abort);
         m_decoder->initialize(0, flags, abort);
+        m_loggedPcmFormat = false;
+        m_emitPcmFormat = false;
+        m_pcmSampleRate = 0;
+        m_pcmChannels = 0;
+        m_pcmChannelMask = 0;
         if (m_descriptor.startPositionSeconds > 0 && m_decoder->can_seek()) {
             m_decoder->seek(m_descriptor.startPositionSeconds, abort);
             pfc::string8 message;
@@ -66,7 +65,26 @@ public:
     }
 
     bool decode_run(audio_chunk& chunk, abort_callback& abort) {
-        return m_decoder.is_valid() && m_decoder->run(chunk, abort);
+        const bool result = m_decoder.is_valid() && m_decoder->run(chunk, abort);
+        if (result && !m_loggedPcmFormat && chunk.get_sample_count() > 0 &&
+            chunk.is_spec_valid()) {
+            m_loggedPcmFormat = true;
+            m_emitPcmFormat = true;
+            m_pcmSampleRate = chunk.get_srate();
+            m_pcmChannels = chunk.get_channels();
+            m_pcmChannelMask = chunk.get_channel_config();
+
+            pfc::string8 message;
+            message << "NCM Bridge v2: decoded PCM format for session "
+                    << m_sessionId.c_str() << ": " << m_pcmSampleRate
+                    << " Hz, " << m_pcmChannels << " channels, mask 0x"
+                    << pfc::format_hex(m_pcmChannelMask);
+            if (m_infoSampleRate > 0 && m_infoSampleRate != m_pcmSampleRate) {
+                message << " (source info reported " << m_infoSampleRate << " Hz)";
+            }
+            console::print(message);
+        }
+        return result;
     }
 
     void decode_seek(double seconds, abort_callback& abort) {
@@ -81,7 +99,14 @@ public:
     }
 
     bool decode_get_dynamic_info(file_info& info, double& delta) {
-        return m_decoder.is_valid() && m_decoder->get_dynamic_info(info, delta);
+        bool changed = m_decoder.is_valid() && m_decoder->get_dynamic_info(info, delta);
+        if (m_emitPcmFormat) {
+            m_emitPcmFormat = false;
+            info.info_set_int("samplerate", m_pcmSampleRate);
+            info.info_set_channels_ex(m_pcmChannels, m_pcmChannelMask);
+            changed = true;
+        }
+        return changed;
     }
 
     bool decode_get_dynamic_info_track(file_info& info, double& delta) {
@@ -107,6 +132,34 @@ public:
     }
 
 private:
+    void ensureDecoderOpen(abort_callback& abort) {
+        if (m_decoder.is_valid()) return;
+
+        const bool isHttp = starts_with_i(m_descriptor.source.c_str(), "http://") ||
+            starts_with_i(m_descriptor.source.c_str(), "https://");
+        pfc::string8 decoderHint;
+        const char* decoderPath = m_descriptor.source.c_str();
+
+        // NetEase CDN URLs carry a signed query string. Letting the input
+        // registry inspect that whole URL makes an otherwise valid `.m4a?...`
+        // path miss the MP4/AAC decoder. Open the HTTP resource first, then
+        // select the decoder with a clean extension-only hint. The returned
+        // foobar2000 HTTP file remains seekable through Range requests.
+        if (isHttp) {
+            auto request = http_client::get()->create_request("GET");
+            m_sourceFile = request->run(m_descriptor.source.c_str(), abort);
+            if (validDecoderExtension(m_descriptor.format)) {
+                decoderHint << "ncm-stream." << m_descriptor.format.c_str();
+                decoderPath = decoderHint.c_str();
+            }
+        } else {
+            filesystem::g_open_read(m_sourceFile, m_descriptor.source.c_str(), abort);
+        }
+
+        input_entry::g_open_for_decoding(
+            m_decoder, m_sourceFile, decoderPath, abort, isHttp);
+    }
+
     static bool starts_with_i(const char* value, const char* prefix) {
         if (value == nullptr || prefix == nullptr) return false;
         const size_t length = std::strlen(prefix);
@@ -125,6 +178,12 @@ private:
     ncmbridge::TrackDescriptor m_descriptor;
     service_ptr_t<file> m_sourceFile;
     service_ptr_t<input_decoder> m_decoder;
+    unsigned m_infoSampleRate = 0;
+    bool m_loggedPcmFormat = false;
+    bool m_emitPcmFormat = false;
+    unsigned m_pcmSampleRate = 0;
+    unsigned m_pcmChannels = 0;
+    unsigned m_pcmChannelMask = 0;
 };
 
 static input_singletrack_factory_t<input_ncm_stream_bridge> g_inputFactory;
