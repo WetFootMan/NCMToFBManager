@@ -27,6 +27,7 @@
 - `audio-glitch.etl`：由 Windows 自带 WPR 记录的定界环形 ETW 跟踪，包含音频引擎、MMCSS、线程调度、DPC/中断与驱动框架事件。
 - `bridge-events.jsonl`：桥接命令、解码块、foobar 输出块和播放状态的高精度时间线。
 - `reported-dropout.json`：用户按 Enter 的 UTC/QPC 故障标记。
+- `component-status.txt`：foobar2000 组件是否在两秒内确认诊断标记；未确认不影响系统 ETW 抓取。
 - `environment.json`：Windows、音频设备、驱动、宿主进程与音频服务快照。
 - `windows-events.json`：抓取期间的相关 Windows 事件。
 - `manifest.json`：文件大小、SHA-256 与抓取元数据。

@@ -17,7 +17,11 @@ struct Metric {
 // redirect component output to an arbitrary path.
 bool captureActive() noexcept;
 
-void logEvent(const char* category, const char* event,
+// Called by the loopback server's timed wait so a capture can acknowledge the
+// marker even when no playback callback happens at that exact moment.
+void poll() noexcept;
+
+bool logEvent(const char* category, const char* event,
               const std::string& sessionId = {},
               std::initializer_list<Metric> metrics = {},
               const std::string& detail = {}) noexcept;

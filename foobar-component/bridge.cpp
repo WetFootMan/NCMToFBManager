@@ -863,6 +863,7 @@ void serverMain() {
     SOCKET listener = INVALID_SOCKET;
     bool loggedBindRetry = false;
     while (!g_stopping.load()) {
+        diagnostics::poll();
         listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (listener == INVALID_SOCKET) break;
         {
@@ -910,6 +911,7 @@ void serverMain() {
         timeval timeout{};
         timeout.tv_usec = 500000;
         const int ready = select(0, &readSet, nullptr, nullptr, &timeout);
+        diagnostics::poll();
         if (ready == 0) continue;
         if (ready == SOCKET_ERROR) {
             if (g_stopping.load()) break;
@@ -935,6 +937,7 @@ void serverMain() {
                 timeval clientTimeout{};
                 clientTimeout.tv_usec = 250000;
                 const int clientReady = select(0, &clientRead, nullptr, nullptr, &clientTimeout);
+                diagnostics::poll();
                 if (clientReady == SOCKET_ERROR) break;
                 if (clientReady > 0) connected = receiveFrame(client);
 

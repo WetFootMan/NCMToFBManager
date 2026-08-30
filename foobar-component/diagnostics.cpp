@@ -16,6 +16,7 @@ constexpr double kGapWarningMs = 250.0;
 constexpr double kNearZeroThreshold = 1.0e-7;
 
 std::atomic<bool> g_captureActive{false};
+std::atomic<bool> g_captureAcknowledged{false};
 std::atomic<ULONGLONG> g_nextMarkerPoll{0};
 std::mutex g_markerMutex;
 std::mutex g_logMutex;
@@ -256,11 +257,28 @@ bool captureActive() noexcept {
     return g_captureActive.load(std::memory_order_relaxed);
 }
 
-void logEvent(const char* category, const char* event,
+void poll() noexcept {
+    const bool active = captureActive();
+    if (!active) {
+        g_captureAcknowledged.store(false, std::memory_order_relaxed);
+        return;
+    }
+    bool expected = false;
+    if (g_captureAcknowledged.compare_exchange_strong(
+            expected, true, std::memory_order_relaxed)) {
+        if (!logEvent("diagnostics", "capture_active")) {
+            // Keep retrying on later server-loop ticks. A transient directory
+            // or sharing failure must not permanently suppress the handshake.
+            g_captureAcknowledged.store(false, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool logEvent(const char* category, const char* event,
               const std::string& sessionId,
               std::initializer_list<Metric> metrics,
               const std::string& detail) noexcept {
-    if (!captureActive() || category == nullptr || event == nullptr) return;
+    if (!captureActive() || category == nullptr || event == nullptr) return false;
     try {
         LARGE_INTEGER frequency{};
         LARGE_INTEGER counter{};
@@ -293,16 +311,19 @@ void logEvent(const char* category, const char* event,
         std::lock_guard<std::mutex> guard(g_logMutex);
         ensureDirectories();
         const std::wstring path = logPath();
-        if (path.empty()) return;
+        if (path.empty()) return false;
         HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return;
+        if (file == INVALID_HANDLE_VALUE) return false;
         DWORD written = 0;
-        WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+        const BOOL succeeded = WriteFile(file, bytes.data(),
+            static_cast<DWORD>(bytes.size()), &written, nullptr);
         CloseHandle(file);
+        return succeeded && written == bytes.size();
     } catch (...) {
         // Diagnostics must never interfere with playback.
+        return false;
     }
 }
 

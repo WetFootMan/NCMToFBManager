@@ -489,6 +489,37 @@
     return leftId === rightId || leftId.split("_")[0] === rightId.split("_")[0];
   }
 
+  function samePlaybackProfile(previous, next) {
+    if (!previous || !next) return false;
+    const previousLevel = firstText(previous.destLevel,
+      previous.soundQuality).toLowerCase();
+    const nextLevel = firstText(next.destLevel, next.soundQuality).toLowerCase();
+    if (previousLevel && nextLevel && previousLevel !== nextLevel) return false;
+
+    // Some CloudMusic load variants omit the quality fields. In that case a
+    // codec change is the only reliable evidence that this is a real quality
+    // switch rather than a background refresh of the same signed resource.
+    const previousFormat = firstText(previous.format).toLowerCase();
+    const nextFormat = firstText(next.format).toLowerCase();
+    if ((!previousLevel || !nextLevel) && previousFormat && nextFormat &&
+        previousFormat !== nextFormat) return false;
+    return true;
+  }
+
+  function mergeDuplicateLoad(current, incoming) {
+    if (!current || !incoming) return;
+    current.playId = incoming.playId || current.playId;
+    current.title = incoming.title || current.title;
+    current.artist = incoming.artist || current.artist;
+    current.album = incoming.album || current.album;
+    current.durationMs = incoming.durationMs || current.durationMs;
+    current.soundQuality = incoming.soundQuality || current.soundQuality;
+    current.destLevel = incoming.destLevel || current.destLevel;
+    // Keep the source and session currently feeding foobar2000. Replacing a
+    // still-valid signed URL here would require a new playlist item and force
+    // WASAPI/ASIO exclusive output to release and reopen the device.
+  }
+
   function captureLoad(args) {
     const parameters = Array.isArray(args) ? args : [];
     const options = parameters[1] && typeof parameters[1] === "object"
@@ -532,7 +563,6 @@
     const destLevel = firstText(options.destLevel, options.level,
       nestedTextByKeys(parameters, ["destLevel"]),
       nestedTextByKeys(parameters, ["level"]), playerQuality).toLowerCase();
-    const sessionId = `s${Date.now().toString(36)}${(++state.sessionSequence).toString(36)}`;
     const previous = state.current;
     // audioplayer.load is also used when NCM replaces the resource underneath
     // an already-playing item (notably after a quality change). That path does
@@ -542,10 +572,7 @@
     const wasPlaying = !!(previous && previous.playing);
     const wasPaused = !!(previous && previous.paused);
     const sameTrack = !!(previous && sameTrackPlayId(previous.playId, playId));
-    if (previous && previous.stopTimer) clearTimeout(previous.stopTimer);
-
-    state.current = {
-      sessionId,
+    const incoming = {
       playId,
       source,
       sourceKind: onlineUrl ? "在线源" : "本地文件",
@@ -556,6 +583,36 @@
       durationMs,
       soundQuality,
       destLevel,
+    };
+
+    // CloudMusic can emit another LOAD while the same item is already
+    // playing, for example when it refreshes an internal signed URL. Creating
+    // a new bridge session for that duplicate makes foobar2000 tear down and
+    // recreate its output stream, which is especially audible in exclusive
+    // mode. Preserve the active session unless the quality/codec really
+    // changed; an intentional quality switch must still reopen the decoder.
+    if (previous && sameTrack && wasPlaying &&
+        samePlaybackProfile(previous, incoming)) {
+      if (previous.stopTimer) clearTimeout(previous.stopTimer);
+      previous.stopTimer = 0;
+      mergeDuplicateLoad(previous, incoming);
+      setStatus("已忽略同曲同音质的重复加载；foobar2000 输出保持连续");
+      log("忽略同曲同音质的重复 audioplayer.load", {
+        sessionId: previous.sessionId,
+        playId: previous.playId,
+        soundQuality: previous.soundQuality,
+        destLevel: previous.destLevel,
+      });
+      renderStatus();
+      return;
+    }
+
+    const sessionId = `s${Date.now().toString(36)}${(++state.sessionSequence).toString(36)}`;
+    if (previous && previous.stopTimer) clearTimeout(previous.stopTimer);
+
+    state.current = {
+      sessionId,
+      ...incoming,
       positionMs: sameTrack ? previous.positionMs : 0,
       playing: wasPlaying,
       paused: wasPlaying && wasPaused,

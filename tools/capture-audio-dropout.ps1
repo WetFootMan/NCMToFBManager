@@ -74,7 +74,7 @@ function Write-Utf8NoBom {
 
 function Save-Json {
     param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)] $Value)
-    Write-Utf8NoBom -Path $Path -Text ($Value | ConvertTo-Json -Depth 8)
+    Write-Utf8NoBom -Path $Path -Text (ConvertTo-Json -InputObject $Value -Depth 8)
 }
 
 function Read-CaptureState {
@@ -418,9 +418,29 @@ Save-Json -Path $markerPath -Value ([ordered]@{
     start_utc = $state.start_utc
 })
 
+$componentAcknowledged = $false
+$acknowledgeDeadline = [DateTime]::UtcNow.AddSeconds(2)
+while ([DateTime]::UtcNow -lt $acknowledgeDeadline) {
+    if ((Test-Path -LiteralPath $bridgeLogPath) -and
+        (Get-Item -LiteralPath $bridgeLogPath).Length -gt $bridgeOffset) {
+        $componentAcknowledged = $true
+        break
+    }
+    Start-Sleep -Milliseconds 100
+}
+Write-Utf8NoBom -Path (Join-Path $captureDirectory 'component-status.txt') -Text (
+    if ($componentAcknowledged) {
+        "foobar2000 component acknowledged the capture marker.`r`n"
+    } else {
+        "No component acknowledgement within 2 seconds; ETW capture remains active.`r`n"
+    })
+
 Clear-Host
 Write-Host 'FiosLivetube 0.2.2 断音抓取正在运行' -ForegroundColor Green
 Write-Host 'Windows 音频 ETW 使用内存环形缓冲，不会持续写入巨大文件。'
+if (-not $componentAcknowledged) {
+    Write-Host '组件时间线暂未响应；系统级 ETW 仍会完整抓取断音。' -ForegroundColor Yellow
+}
 Write-Host '请保持网易云音乐和 foobar2000 正常播放。'
 Write-Host "听到短暂断音后，立刻回到此窗口按 Enter。" -ForegroundColor Yellow
 Write-Host '不要在没有出现故障时长时间放置；如需恢复，可重新运行本脚本并使用 -Action Stop。'
