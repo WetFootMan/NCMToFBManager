@@ -4,7 +4,7 @@
 
 DECLARE_COMPONENT_VERSION(
     "FiosLivetube-NCMtoFB",
-    "0.2.0",
+    "0.2.1",
     "Relays NetEase Cloud Music source URLs and one-way playback commands "
     "to foobar2000, where the original compressed stream is decoded. "
     "Supported jymaster sessions can use the locally installed NetEase "

@@ -1,4 +1,4 @@
-#define AppVersion "0.2.0"
+#define AppVersion "0.2.1"
 #define AppName "FiosLivetube-NCMtoFB"
 #define AppPublisher "Fio"
 #define AppURL "https://github.com/fiocadny/FiosLivetube-NCMtoFB"
@@ -6,10 +6,10 @@
 [Setup]
 #ifdef TEST_BUILD
 AppId={{082F780B-5CD9-4E18-9031-37751275985F}
-OutputBaseFilename=FiosLivetube-NCMtoFB-0.2.0-setup-test
+OutputBaseFilename=FiosLivetube-NCMtoFB-{#AppVersion}-setup-test
 #else
 AppId={{AE3CE9F8-0DC4-49F1-AECB-6A7A965F697B}
-OutputBaseFilename=FiosLivetube-NCMtoFB-0.2.0-setup
+OutputBaseFilename=FiosLivetube-NCMtoFB-{#AppVersion}-setup
 #endif
 AppName={#AppName}
 AppVersion={#AppVersion}
@@ -39,10 +39,10 @@ CloseApplications=force
 RestartApplications=yes
 Uninstallable=yes
 CreateUninstallRegKey=yes
-UninstallDisplayName=FiosLivetube-NCMtoFB 0.2.0
+UninstallDisplayName={#AppName} {#AppVersion}
 UninstallDisplayIcon={uninstallexe}
-VersionInfoVersion=0.2.0.0
-VersionInfoProductVersion=0.2.0.0
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppVersion}.0
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription=网易云音乐到 foobar2000 音频桥接安装器
 VersionInfoProductName={#AppName}
@@ -55,7 +55,7 @@ Name: "chinesesimp"; MessagesFile: "build\ChineseSimplified.isl"
 
 [Files]
 Source: "build\payload\BetterNCMII.dll"; DestDir: "{app}\payload"; Flags: ignoreversion
-Source: "build\payload\FiosLivetube-NCMtoFB-0.2.0.plugin"; DestDir: "{app}\payload"; Flags: ignoreversion
+Source: "build\payload\FiosLivetube-NCMtoFB-{#AppVersion}.plugin"; DestDir: "{app}\payload"; Flags: ignoreversion
 Source: "build\payload\main.js"; DestDir: "{app}\payload"; DestName: "plugin-main.js"; Flags: ignoreversion
 Source: "build\payload\manifest.json"; DestDir: "{app}\payload"; DestName: "plugin-manifest.json"; Flags: ignoreversion
 Source: "build\payload\plugin.path.meta"; DestDir: "{app}\payload"; Flags: ignoreversion
@@ -89,9 +89,14 @@ var
   BetterNcmDataRoot: String;
   NcmVersion: String;
   FoobarVersion: String;
+  NcmVersionCompatible: Boolean;
+  FoobarVersionCompatible: Boolean;
+  HostVersionsCompatible: Boolean;
+  UnsupportedConsentByParameter: Boolean;
   StatePath: String;
   BackupRoot: String;
   DetectionPage: TOutputMsgMemoWizardPage;
+  CompatibilityRiskPage: TInputOptionWizardPage;
   ExternalDeploymentDone: Boolean;
   UninstallTestMode: Boolean;
   VcRuntimeRestartRequired: Boolean;
@@ -236,33 +241,18 @@ begin
   Result := 'C:\betterncm';
 end;
 
-function CheckHostVersion(const Path, RequiredVersion, FriendlyRequiredVersion,
-  DisplayName: String; var ActualVersion: String): Boolean;
-var
-  RequiredText: String;
+function CheckHostVersion(const Path, RequiredVersion: String;
+  var ActualVersion: String): Boolean;
 begin
   ActualVersion := '';
   Result := GetVersionNumbersString(Path, ActualVersion);
   if not Result then
   begin
-    SuppressibleMsgBox(DisplayName + ' 的程序文件没有可读取的版本资源：' + #13#10 + Path,
-      mbCriticalError, MB_OK, IDOK);
+    ActualVersion := '无法读取版本资源';
     Exit;
   end;
 
   Result := CompareText(ActualVersion, RequiredVersion) = 0;
-  if not Result then
-  begin
-    RequiredText := FriendlyRequiredVersion;
-    if CompareText(FriendlyRequiredVersion, RequiredVersion) <> 0 then
-      RequiredText := RequiredText + '（文件数值版本 ' + RequiredVersion + '）';
-    SuppressibleMsgBox(
-      DisplayName + ' 版本不受支持，安装已拒绝。' + #13#10#13#10 +
-      '检测到的文件数值版本：' + ActualVersion + #13#10 +
-      '要求版本：' + RequiredText + #13#10 +
-      '程序位置：' + Path,
-      mbCriticalError, MB_OK, IDOK);
-  end;
 end;
 
 function DetectAndValidateHosts: Boolean;
@@ -282,12 +272,14 @@ begin
     Exit;
   end;
 
-  if not CheckHostVersion(NcmExe, RequiredNcmVersion, RequiredNcmDisplayVersion,
-    '网易云音乐', NcmVersion) then
-    Exit;
-  if not CheckHostVersion(FoobarExe, RequiredFoobarVersion, RequiredFoobarVersion,
-    'foobar2000', FoobarVersion) then
-    Exit;
+  NcmVersionCompatible := CheckHostVersion(NcmExe, RequiredNcmVersion, NcmVersion);
+  FoobarVersionCompatible := CheckHostVersion(FoobarExe, RequiredFoobarVersion, FoobarVersion);
+  HostVersionsCompatible := NcmVersionCompatible and FoobarVersionCompatible;
+
+  if not NcmVersionCompatible then
+    Log('Unsupported NetEase Cloud Music version detected: ' + NcmVersion + ' at ' + NcmExe);
+  if not FoobarVersionCompatible then
+    Log('Unsupported foobar2000 version detected: ' + FoobarVersion + ' at ' + FoobarExe);
 
   NcmRoot := ExtractFileDir(NcmExe);
   FoobarRoot := ExtractFileDir(FoobarExe);
@@ -299,25 +291,90 @@ end;
 function InitializeSetup: Boolean;
 begin
   ExternalDeploymentDone := False;
-  Result := IsWin64 and DetectAndValidateHosts;
+  UnsupportedConsentByParameter :=
+    CompareText(ExpandConstant('{param:ALLOWUNSUPPORTED|0}'), '1') = 0;
+
+  Result := IsWin64;
   if not IsWin64 then
+  begin
     SuppressibleMsgBox('本项目只支持 64 位 Windows。', mbCriticalError, MB_OK, IDOK);
+    Exit;
+  end;
+
+  Result := DetectAndValidateHosts;
+  if not Result then
+    Exit;
+
+  if (not HostVersionsCompatible) and WizardSilent and
+    (not UnsupportedConsentByParameter) then
+  begin
+    Log('Silent installation refused: unsupported host versions require /ALLOWUNSUPPORTED=1.');
+    Result := False;
+  end;
 end;
 
 procedure InitializeWizard;
 var
   Summary: String;
+  RiskText: String;
+  PageAfterId: Integer;
+  PageCaption: String;
+  PageDescription: String;
 begin
+  PageAfterId := wpWelcome;
+  if (not HostVersionsCompatible) and (not UnsupportedConsentByParameter) then
+  begin
+    RiskText :=
+      '检测到的宿主版本：' + #13#10 +
+      '网易云音乐：' + NcmVersion + #13#10 + NcmExe + #13#10#13#10 +
+      'foobar2000：' + FoobarVersion + #13#10 + FoobarExe + #13#10#13#10 +
+      '建议版本：' + #13#10 +
+      '网易云音乐 ' + RequiredNcmDisplayVersion +
+        '（文件数值版本 ' + RequiredNcmVersion + '）' + #13#10 +
+      'foobar2000 ' + RequiredFoobarVersion + ' x64' + #13#10#13#10 +
+      '继续安装的风险：网易云内部接口、BetterNCM 注入点和母带 DLL 哈希可能已经变化；' +
+      '可能出现插件无法加载、无声、403、切歌异常或播放器不稳定。' +
+      '母带处理在校验不通过时会回退，但其他兼容性问题无法保证。';
+    CompatibilityRiskPage := CreateInputOptionPage(wpWelcome,
+      '宿主版本未经验证', '请确认是否承担兼容性风险', RiskText, False, False);
+    CompatibilityRiskPage.Add('我已阅读上述风险，仍要继续安装到检测到的版本');
+    PageAfterId := CompatibilityRiskPage.ID;
+  end;
+
+  if HostVersionsCompatible then
+  begin
+    PageCaption := '宿主检测通过';
+    PageDescription := '版本与安装位置符合已验证基线';
+  end
+  else
+  begin
+    PageCaption := '宿主检测完成（存在兼容性风险）';
+    PageDescription := '安装器将按用户选择继续使用未经验证的宿主版本';
+  end;
+
   Summary :=
-    '已检测到兼容宿主：' + #13#10#13#10 +
-    '网易云音乐 ' + RequiredNcmDisplayVersion +
-      '（文件数值版本 ' + NcmVersion + '）' + #13#10 + NcmExe + #13#10#13#10 +
+    '检测到的宿主：' + #13#10#13#10 +
+    '网易云音乐（文件数值版本 ' + NcmVersion + '）' + #13#10 + NcmExe + #13#10#13#10 +
     'foobar2000 ' + FoobarVersion + #13#10 + FoobarExe + #13#10#13#10 +
     'foobar2000 配置目录：' + #13#10 + FoobarProfileRoot + #13#10#13#10 +
     'BetterNCM 数据目录：' + #13#10 + BetterNcmDataRoot;
-  DetectionPage := CreateOutputMsgMemoPage(wpWelcome,
-    '宿主检测通过', '版本与安装位置符合要求',
+  DetectionPage := CreateOutputMsgMemoPage(PageAfterId,
+    PageCaption, PageDescription,
     '安装器将把桥接依赖部署到以下位置：', Summary);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (not HostVersionsCompatible) and (not UnsupportedConsentByParameter) and
+    (CurPageID = CompatibilityRiskPage.ID) and
+    (not CompatibilityRiskPage.Values[0]) then
+  begin
+    SuppressibleMsgBox(
+      '如需继续，请勾选“我已阅读上述风险”。否则请点击“取消”退出安装，' +
+      '并安装建议的宿主版本。', mbError, MB_OK, IDOK);
+    Result := False;
+  end;
 end;
 
 function ExternalId(Index: Integer): String;
@@ -353,7 +410,7 @@ function ExternalSource(Index: Integer): String;
 begin
   case Index of
     1: Result := ExpandConstant('{app}\payload\BetterNCMII.dll');
-    2: Result := ExpandConstant('{app}\payload\FiosLivetube-NCMtoFB-0.2.0.plugin');
+    2: Result := ExpandConstant('{app}\payload\FiosLivetube-NCMtoFB-{#AppVersion}.plugin');
     3: Result := ExpandConstant('{app}\payload\plugin-main.js');
     4: Result := ExpandConstant('{app}\payload\plugin-manifest.json');
     5: Result := ExpandConstant('{app}\payload\plugin.path.meta');
@@ -408,11 +465,11 @@ begin
     Exit;
 
   RuntimeInstaller := ExpandConstant('{app}\payload\VC_redist.x64.exe');
-  if not Exec(RuntimeInstaller, '/install /quiet /norestart', '', SW_HIDE,
+  if not Exec(RuntimeInstaller, '/install /passive /norestart', '', SW_SHOW,
     ewWaitUntilTerminated, ResultCode) then
     RaiseException('无法启动 Microsoft Visual C++ x64 运行库安装程序。');
 
-  if ResultCode = 3010 then
+  if (ResultCode = 3010) or (ResultCode = 1641) then
     VcRuntimeRestartRequired := True
   else if (ResultCode <> 0) and (ResultCode <> 1638) then
     RaiseException(Format('Microsoft Visual C++ x64 运行库安装失败（退出码 %d）。', [ResultCode]));

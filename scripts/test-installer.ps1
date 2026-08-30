@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$setup = Join-Path $repoRoot 'dist\FiosLivetube-NCMtoFB-0.2.0-setup-test.exe'
+$setup = Join-Path $repoRoot 'dist\FiosLivetube-NCMtoFB-0.2.1-setup-test.exe'
 $testUninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{082F780B-5CD9-4E18-9031-37751275985F}_is1'
 
 function Assert-True([bool] $Condition, [string] $Message) {
@@ -52,6 +52,22 @@ try {
     Assert-True ($wrong.ExitCode -ne 0) 'Wrong NCM version was not rejected.'
     Assert-True (-not (Test-Path -LiteralPath $wrongApp)) 'Wrong-version install wrote the application directory.'
 
+    $unsupportedLog = Join-Path $root 'unsupported-consent.log'
+    $unsupportedArgs = @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLOWTESTMODE=1', '/ALLOWUNSUPPORTED=1',
+        "/NCMPath=$wrongNcm", "/FoobarPath=$wrongFoobar", "/FoobarProfilePath=$wrongProfile",
+        "/BetterNCMDataPath=$wrongBetter", "/DIR=$wrongApp", "/LOG=$unsupportedLog"
+    )
+    $unsupportedInstall = Start-Process -FilePath $setup -ArgumentList $unsupportedArgs -Wait -PassThru
+    Assert-True ($unsupportedInstall.ExitCode -eq 0) "Explicit unsupported-version install failed with exit code $($unsupportedInstall.ExitCode)."
+    Assert-True (Test-Path -LiteralPath (Join-Path $wrongApp 'install-state.ini')) 'Explicit unsupported-version install did not deploy.'
+    $unsupportedUninstall = Start-Process -FilePath (Join-Path $wrongApp 'unins000.exe') -ArgumentList @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+    ) -Wait -PassThru
+    Start-Sleep -Milliseconds 700
+    Assert-True ($unsupportedUninstall.ExitCode -eq 0) 'Explicit unsupported-version test uninstall failed.'
+    Assert-True (-not (Test-Path -LiteralPath $wrongApp)) 'Explicit unsupported-version test install was not removed.'
+
     $ncm = Join-Path $root 'ncm'
     $foobar = Join-Path $root 'foobar'
     $profile = Join-Path $root 'profile'
@@ -92,6 +108,7 @@ try {
 
     [pscustomobject]@{
         WrongVersionRejected = $true
+        WrongVersionCanContinueWithExplicitConsent = $true
         CompatibleInstallSucceeded = $true
         WindowsUninstallRegistration = $true
         OriginalFilesRestored = $true

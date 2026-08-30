@@ -15,7 +15,7 @@ $betterNcmUrl = 'https://github.com/std-microblock/chromatic/releases/download/1
 $betterNcmSha256 = 'a7c77af418d7940e63faa58ea036fba1f4baad497947109ea52ed78c8e86608f'
 $translationUrl = 'https://raw.githubusercontent.com/kira-96/Inno-Setup-Chinese-Simplified-Translation/1ff90acc4ed4aee82b1cda43253243deee3daed4/ChineseSimplified.isl'
 $translationSha256 = 'bf0751fa176569c6faa2f6e17ed2734617bef325d5cc06eae030fdd0258ee778'
-$vcRedistUrl = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+$vcRedistUrl = 'https://aka.ms/vc14/vc_redist.x64.exe'
 
 if (-not $ISCCPath) {
     $candidates = @(
@@ -32,7 +32,7 @@ if (-not $ISCCPath -or -not (Test-Path -LiteralPath $ISCCPath)) {
 }
 
 $requiredFiles = @(
-    (Join-Path $dist 'FiosLivetube-NCMtoFB-0.2.0.plugin'),
+    (Join-Path $dist 'FiosLivetube-NCMtoFB-0.2.1.plugin'),
     (Join-Path $repoRoot 'betterncm-plugin\main.js'),
     (Join-Path $repoRoot 'betterncm-plugin\manifest.json'),
     (Join-Path $repoRoot 'foobar-component\build\Release\foo_ncm_pcm_bridge.dll')
@@ -65,24 +65,8 @@ if ($actualTranslationHash -ne $translationSha256) {
     throw "Inno Setup translation hash mismatch: $actualTranslationHash"
 }
 
-$vcRedistCandidates = @()
-foreach ($vcRoot in @(
-    (Join-Path $env:ProgramFiles 'Microsoft Visual Studio'),
-    'C:\Program\VC\Redist\MSVC'
-)) {
-    if (Test-Path -LiteralPath $vcRoot) {
-        $vcRedistCandidates += Get-ChildItem -LiteralPath $vcRoot -Filter 'vc_redist.x64.exe' -File -Recurse -ErrorAction SilentlyContinue
-    }
-}
-$vcRedistSource = $vcRedistCandidates |
-    Sort-Object { try { [version]$_.VersionInfo.FileVersion } catch { [version]'0.0' } } -Descending |
-    Select-Object -First 1
 $vcRedistPath = Join-Path $payloadRoot 'VC_redist.x64.exe'
-if ($vcRedistSource) {
-    Copy-Item -LiteralPath $vcRedistSource.FullName -Destination $vcRedistPath
-} else {
-    Invoke-WebRequest -Uri $vcRedistUrl -OutFile $vcRedistPath
-}
+Invoke-WebRequest -Uri $vcRedistUrl -OutFile $vcRedistPath
 $vcSignature = Get-AuthenticodeSignature -FilePath $vcRedistPath
 if (($vcSignature.Status -ne 'Valid') -or
     ($vcSignature.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)')) {
@@ -105,9 +89,9 @@ if ($TestBuild) { $arguments = @('/DTEST_BUILD=1') + $arguments }
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
 
 $outputName = if ($TestBuild) {
-    'FiosLivetube-NCMtoFB-0.2.0-setup-test.exe'
+    'FiosLivetube-NCMtoFB-0.2.1-setup-test.exe'
 } else {
-    'FiosLivetube-NCMtoFB-0.2.0-setup.exe'
+    'FiosLivetube-NCMtoFB-0.2.1-setup.exe'
 }
 $output = Join-Path $dist $outputName
 if (-not (Test-Path -LiteralPath $output)) { throw "Expected installer not found: $output" }
@@ -118,6 +102,7 @@ $signature = Get-AuthenticodeSignature -FilePath $output
     Length = (Get-Item -LiteralPath $output).Length
     SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $output).Hash.ToLowerInvariant()
     AuthenticodeStatus = $signature.Status
+    BundledVCRuntimeSource = $vcRedistUrl
     BundledVCRuntimeVersion = (Get-Item -LiteralPath $vcRedistPath).VersionInfo.FileVersion
     BundledVCRuntimeSHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $vcRedistPath).Hash.ToLowerInvariant()
 }
