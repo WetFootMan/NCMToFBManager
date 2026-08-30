@@ -2,7 +2,21 @@
 
 让网易云音乐 Windows 客户端继续作为操作界面，但把实际可听的音频交给 foobar2000 打开、解码并输出。
 
-0.2.0 不再传输网易云解码后的 PCM。BetterNCM 插件从网易云内部播放调用中取得当前音频源与播放命令，通过本机 WebSocket 发给 foobar2000 组件；组件再调用 foobar2000 自己的输入解码器读取原始压缩流。网易云仍保留一个静音的“影子播放”会话，用于维持客户端 UI、播放进度和内部状态。
+0.2.0 不再传输网易云解码后的 PCM。BetterNCM 插件从网易云内部播放调用中取得当前音频源、音质级别与播放命令，通过本机 WebSocket 发给 foobar2000 组件；组件再调用 foobar2000 自己的输入解码器读取原始压缩流。网易云仍保留一个静音的“影子播放”会话，用于维持客户端 UI、播放进度和内部状态。
+
+## 一键安装（推荐）
+
+要求 Windows 10/11 x64、网易云音乐 `3.1.38.205386` x64 和 foobar2000 `2.25.10` x64。
+
+1. 从 [v0.2.0 Release](https://github.com/fiocadny/FiosLivetube-NCMtoFB/releases/tag/v0.2.0) 下载 `FiosLivetube-NCMtoFB-0.2.0-setup.exe` 和 `SHA256SUMS.txt`，先核对 SHA-256。
+2. 保存尚未落盘的播放器配置，然后运行安装器并允许 UAC 管理员权限。
+3. 安装器会自动定位并严格校验两个宿主版本，再部署 BetterNCM 1.3.4、桥接插件、foobar2000 组件和所需 Microsoft VC++ x64 运行库。找不到宿主或版本不符时会拒绝安装，不会尝试写入其他版本。
+4. 安装器会先请求两个播放器退出，并结束仍占用目标 DLL 的后台进程。安装完成后若播放器没有自动恢复，请手动重新打开 foobar2000 和网易云音乐。
+5. 直接在网易云音乐界面点击播放；声音将由 foobar2000 打开、解码并输出。
+
+项目会注册到 Windows“设置 → 应用 → 已安装的应用”和传统“程序和功能”。从这里卸载时，被替换的共享文件会恢复，安装器创建或接管的本项目文件会删除；其他 BetterNCM 插件、共享 loader、用户数据和共享 VC++ 运行库不会被递归清理。卸载也会关闭正在占用组件 DLL 的两个播放器，请先保存配置。
+
+当前预编译安装器没有 Authenticode 数字签名，首次运行可能出现 SmartScreen 提示。请只从本仓库的 GitHub Releases 下载，并以同一 Release 内的 `SHA256SUMS.txt` 为准；不信任预编译文件时可按后文自行构建。
 
 ## 0.2.0 工作状态
 
@@ -10,7 +24,9 @@
 - 支持网易云暴露出的 HTTP/HTTPS 音频地址，以及普通的本地绝对路径。
 - 在线签名地址由 foobar2000 的 HTTP 文件系统读取；插件只提供干净的格式提示，避免查询参数干扰 M4A/FLAC 等解码器选择。
 - foobar2000 的实际输入解码器负责提供编码、码率、采样率、位深和声道信息；网易云传来的 `format` 只在解码器没有报告编码时作为后备值。
-- 解码后的 `audio_chunk` 不做重采样或声道转换，按源采样率直接进入 foobar2000 的 DSP/输出链。
+- 普通音质的 `audio_chunk` 不做重采样或声道转换，按源采样率直接进入 foobar2000 的 DSP/输出链。
+- “超清母带”会话由 foobar2000 先解码网易云提供的 FLAC，再用 foobar2000 重采样器转换为 192 kHz 双声道浮点 PCM，最后调用本机网易云已安装的母带 AI 处理器；送入 foobar2000 DSP/输出链的实际音频块为 192 kHz。
+- 母带适配器严格锁定已验证的网易云 `3.1.38.205386` DLL 与本机模型文件哈希；缺少文件、版本不符或初始化失败时自动退回原始 FLAC 解码，不会把普通音源伪装成 192 kHz。
 - 播放、暂停、停止和拖动进度从网易云单向传给 foobar2000。
 - 暂停立即生效；默认继续持有 foobar2000 输出设备 5 秒。5 秒内恢复直接继续，超时后停止 foobar2000 以释放独占设备；再次播放时从记录位置重开源。
 - 切歌以独立会话标识隔离，不再残留上一首 PCM 队列；正常切歌与自动下一首期间不会短暂解除网易云静音。
@@ -27,16 +43,12 @@
 
 组件 DLL 与 BetterNCM slug 中仍保留 `pcm_bridge` / `NCMFoobarPCMBridge` 旧名，以便从 0.1.0 平滑升级；0.2.0 的数据通道已经不传 PCM。
 
-## 安装
+## 手动安装
 
-需要 Windows 10/11 x64、foobar2000 v2 x64、网易云音乐 v3 和 BetterNCM。
-
-当前预编译附件没有 Authenticode 数字签名。请只从项目自己的 GitHub Releases 下载，并用同一 Release 中的 `SHA256SUMS.txt` 核对文件哈希；不信任预编译文件时可按下文自行构建。
-
-1. 在 foobar2000 的 `Preferences > Components` 中安装 `foo_ncm_pcm_bridge-0.2.0.fb2k-component`，然后重启 foobar2000。
-2. 通过 BetterNCM 的本地插件安装功能安装 `FiosLivetube-NCMtoFB-0.2.0.plugin`。若当前 BetterNCM 版本没有该入口，可把 `.plugin` 文件放入 BetterNCM 的 `plugins` 目录后重启网易云音乐。
-3. 在插件设置中确认 foobar2000 可执行文件路径；“暂停后释放独占设备”默认是 `5000 ms`。
-4. 直接在网易云音乐界面点击播放。插件会连接或启动 foobar2000，随后由 foobar2000 打开当前音频源并输出声音。
+1. 先安装 BetterNCM 1.3.4。
+2. 在 foobar2000 的 `Preferences > Components` 中安装 `foo_ncm_pcm_bridge-0.2.0.fb2k-component`，然后重启 foobar2000。
+3. 通过 BetterNCM 的本地插件安装功能安装 `FiosLivetube-NCMtoFB-0.2.0.plugin`。若当前 BetterNCM 版本没有该入口，可把 `.plugin` 文件放入 BetterNCM 的 `plugins` 目录后重启网易云音乐。
+4. 在插件设置中确认 foobar2000 可执行文件路径；“暂停后释放独占设备”默认是 `5000 ms`。
 
 组件会静音 Windows 中的 `cloudmusic.exe` 音频会话，防止网易云影子播放与 foobar2000 重叠。关闭桥接、切换到不支持的源或 WebSocket 断开时，组件恢复这些会话原来的静音状态。
 
@@ -46,7 +58,9 @@
 
 暂停时 foobar2000 先保持独占设备约 5 秒；持续暂停超过该时间才执行停止并释放。等待时间可在 BetterNCM 插件设置中调整为 0–60000 ms。
 
-桥接组件本身不会固定输出采样率。未启用重采样 DSP 时，WASAPI Exclusive/ASIO 会按 foobar2000 解码出的源采样率重新打开设备。部分声卡驱动的控制面板会在播放开始后延迟数秒才刷新采样率，这不代表音频仍由网易云解码。
+普通音质下，桥接组件不会固定输出采样率。未启用重采样 DSP 时，WASAPI Exclusive/ASIO 会按 foobar2000 解码出的源采样率重新打开设备。“超清母带”成功启用时，组件实际输出 192 kHz PCM，foobar2000 状态信息和独占设备应切换到 192 kHz；若版本校验失败并回退，则仍显示并输出原始 FLAC 的真实采样率。部分声卡驱动的控制面板会在播放开始后延迟数秒才刷新采样率。
+
+母带 AI 需要先积累约一秒处理窗口，开始播放、Seek 和暂停超时后重开时会比普通音质多出一段启动延迟。这是当前实现为了连续输出所保留的处理延迟，不会用静音块或重复块伪造数据。
 
 ## 从 0.1.0 升级
 
@@ -59,6 +73,7 @@
 要求：
 
 - Visual Studio 2022，安装“使用 C++ 的桌面开发”和 MSVC v142 build tools；
+- Inno Setup 6（生成一键 EXE 安装器）；
 - PowerShell 5.1 或更新版本；
 - [foobar2000 SDK](https://www.foobar2000.org/SDK)，本项目验证的是 `2025-03-07` 版本。
 
@@ -76,6 +91,13 @@
 ```
 
 发布附件与 `SHA256SUMS.txt` 生成在 `dist/`。SDK 本身不会被打进源码包。
+
+仅重建安装器可运行 `.\scripts\build-installer.ps1`；安装/卸载隔离验收使用测试构建：
+
+```powershell
+.\scripts\build-installer.ps1 -TestBuild
+.\scripts\test-installer.ps1
+```
 
 已启动装有 0.2.0 组件的 foobar2000 时，可用 Node.js 检查 v2 WebSocket 握手：
 
@@ -98,6 +120,8 @@ node .\tools\test-websocket.js "D:\Music\test.flac"
 - 在线签名地址可能过期。暂停超过 5 秒后的重开若遇到地址失效，需要在网易云重新加载该曲目。
 - 是否 bit-perfect 取决于源格式、foobar2000 解码器、DSP、ReplayGain 和输出设置。
 - 若启用了 foobar2000 的重采样 DSP，声卡看到的是 DSP 输出采样率而非音源采样率；桥接组件不会越过或修改用户的 DSP 配置。
+- “超清母带”例外地包含一次明确的 192 kHz 重采样和网易云母带 AI 处理，因此不属于原始 FLAC 的 bit-perfect 直通；普通音质路径仍不经过这条处理链。
+- 母带功能依赖用户电脑上合法安装的网易云 DLL 与模型。本仓库及发布附件不包含、提取或再分发这些专有文件；网易云升级后若文件哈希变化，组件会安全回退，等待项目适配新版本。
 - 只监听回环地址，但 URL 中的固定标记是公开协议字段，不是身份认证。详见 `SECURITY.md`。
 
 ## 参考与许可

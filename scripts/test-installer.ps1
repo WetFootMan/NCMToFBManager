@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[CmdletBinding()]
+param(
+    [string] $NcmExe = 'C:\Program Files\NetEase\CloudMusic\cloudmusic.exe',
+    [string] $FoobarExe = 'C:\Program Files\foobar2000\foobar2000.exe',
+    [switch] $KeepWorkspace
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$setup = Join-Path $repoRoot 'dist\FiosLivetube-NCMtoFB-0.2.0-setup-test.exe'
+$testUninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{082F780B-5CD9-4E18-9031-37751275985F}_is1'
+
+function Assert-True([bool] $Condition, [string] $Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+function Assert-SafeTestRoot([string] $Path) {
+    $resolved = [IO.Path]::GetFullPath($Path)
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+    if ((-not $resolved.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase)) -or
+        (-not ([IO.Path]::GetFileName($resolved)).StartsWith('FiosLivetubeInstallerTest-', [StringComparison]::Ordinal))) {
+        throw "Refusing to remove unsafe test path: $resolved"
+    }
+}
+
+Assert-True (Test-Path -LiteralPath $setup) "Test installer is missing: $setup"
+Assert-True (Test-Path -LiteralPath $NcmExe) "NCM executable is missing: $NcmExe"
+Assert-True (Test-Path -LiteralPath $FoobarExe) "foobar2000 executable is missing: $FoobarExe"
+Assert-True (-not (Test-Path -LiteralPath $testUninstallKey)) 'A test-build uninstall entry already exists.'
+
+$root = Join-Path ([IO.Path]::GetTempPath()) ('FiosLivetubeInstallerTest-' + [guid]::NewGuid().ToString('N'))
+Assert-SafeTestRoot $root
+New-Item -ItemType Directory -Path $root | Out-Null
+
+try {
+    $wrongNcm = Join-Path $root 'wrong-ncm'
+    $wrongFoobar = Join-Path $root 'wrong-foobar'
+    $wrongProfile = Join-Path $root 'wrong-profile'
+    $wrongBetter = Join-Path $root 'wrong-betterncm'
+    $wrongApp = Join-Path $root 'wrong-app'
+    New-Item -ItemType Directory -Path $wrongNcm, $wrongFoobar, $wrongProfile, $wrongBetter | Out-Null
+    Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\notepad.exe') -Destination (Join-Path $wrongNcm 'cloudmusic.exe')
+    Copy-Item -LiteralPath $FoobarExe -Destination (Join-Path $wrongFoobar 'foobar2000.exe')
+    $wrongLog = Join-Path $root 'wrong-version.log'
+    $wrongArgs = @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLOWTESTMODE=1',
+        "/NCMPath=$wrongNcm", "/FoobarPath=$wrongFoobar", "/FoobarProfilePath=$wrongProfile",
+        "/BetterNCMDataPath=$wrongBetter", "/DIR=$wrongApp", "/LOG=$wrongLog"
+    )
+    $wrong = Start-Process -FilePath $setup -ArgumentList $wrongArgs -Wait -PassThru
+    Assert-True ($wrong.ExitCode -ne 0) 'Wrong NCM version was not rejected.'
+    Assert-True (-not (Test-Path -LiteralPath $wrongApp)) 'Wrong-version install wrote the application directory.'
+
+    $ncm = Join-Path $root 'ncm'
+    $foobar = Join-Path $root 'foobar'
+    $profile = Join-Path $root 'profile'
+    $better = Join-Path $root 'betterncm'
+    $app = Join-Path $root 'app'
+    $runtime = Join-Path $better 'plugins_runtime\NCMFoobarPCMBridge'
+    New-Item -ItemType Directory -Path $ncm, $foobar, $profile, (Join-Path $better 'plugins'), $runtime | Out-Null
+    Copy-Item -LiteralPath $NcmExe -Destination (Join-Path $ncm 'cloudmusic.exe')
+    Copy-Item -LiteralPath $FoobarExe -Destination (Join-Path $foobar 'foobar2000.exe')
+    [IO.File]::WriteAllText((Join-Path $ncm 'msimg32.dll'), 'legacy-loader', [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $better 'plugins\NCMFoobarPCMBridge.plugin'), 'legacy-plugin', [Text.UTF8Encoding]::new($false))
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'installer\build\payload\main.js') -Destination (Join-Path $runtime 'main.js')
+
+    $installLog = Join-Path $root 'install.log'
+    $installArgs = @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLOWTESTMODE=1',
+        "/NCMPath=$ncm", "/FoobarPath=$foobar", "/FoobarProfilePath=$profile",
+        "/BetterNCMDataPath=$better", "/DIR=$app", "/LOG=$installLog"
+    )
+    $install = Start-Process -FilePath $setup -ArgumentList $installArgs -Wait -PassThru
+    Assert-True ($install.ExitCode -eq 0) "Test install failed with exit code $($install.ExitCode)."
+    Assert-True (Test-Path -LiteralPath $testUninstallKey) 'Windows uninstall entry was not registered.'
+    Assert-True (Select-String -LiteralPath (Join-Path $app 'install-state.ini') -SimpleMatch 'Completed=1' -Quiet) 'Ownership manifest is incomplete.'
+
+    $uninstallLog = Join-Path $root 'uninstall.log'
+    $uninstall = Start-Process -FilePath (Join-Path $app 'unins000.exe') -ArgumentList @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$uninstallLog"
+    ) -Wait -PassThru
+    Start-Sleep -Milliseconds 700
+    Assert-True ($uninstall.ExitCode -eq 0) "Test uninstall failed with exit code $($uninstall.ExitCode)."
+    Assert-True (-not (Test-Path -LiteralPath $testUninstallKey)) 'Windows uninstall entry remains after uninstall.'
+    Assert-True ((Get-Content -Raw -LiteralPath (Join-Path $ncm 'msimg32.dll')) -eq 'legacy-loader') 'Original shared BetterNCM loader was not restored.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $better 'plugins\NCMFoobarPCMBridge.plugin'))) 'Adopted old plugin package remains.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $runtime 'main.js'))) 'Adopted project runtime file remains.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $runtime 'manifest.json'))) 'Installer-created plugin manifest remains.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $profile 'user-components-x64\foo_ncm_pcm_bridge\foo_ncm_pcm_bridge.dll'))) 'Installer-created component remains.'
+    Assert-True (-not (Test-Path -LiteralPath $app)) 'Application directory remains after complete uninstall.'
+
+    [pscustomobject]@{
+        WrongVersionRejected = $true
+        CompatibleInstallSucceeded = $true
+        WindowsUninstallRegistration = $true
+        OriginalFilesRestored = $true
+        CreatedFilesRemoved = $true
+        Workspace = if ($KeepWorkspace) { $root } else { 'cleaned after successful test' }
+    }
+} finally {
+    if (-not $KeepWorkspace -and (Test-Path -LiteralPath $root)) {
+        Assert-SafeTestRoot $root
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}

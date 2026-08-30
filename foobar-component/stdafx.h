@@ -6,6 +6,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
 #include <mmsystem.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
@@ -23,6 +24,7 @@
 #include <deque>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>

@@ -3,7 +3,9 @@
 param(
     [string] $SdkRoot = '',
     [string] $MSBuildPath = '',
-    [switch] $SkipBuild
+    [string] $ISCCPath = '',
+    [switch] $SkipBuild,
+    [switch] $SkipInstaller
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,9 +15,9 @@ $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $dist = Join-Path $repoRoot 'dist'
 
 if (-not $SkipBuild) {
-    $buildArguments = @('-Configuration', 'Release')
-    if ($SdkRoot) { $buildArguments += @('-SdkRoot', $SdkRoot) }
-    if ($MSBuildPath) { $buildArguments += @('-MSBuildPath', $MSBuildPath) }
+    $buildArguments = @{ Configuration = 'Release' }
+    if ($SdkRoot) { $buildArguments.SdkRoot = $SdkRoot }
+    if ($MSBuildPath) { $buildArguments.MSBuildPath = $MSBuildPath }
     & (Join-Path $PSScriptRoot 'build.ps1') @buildArguments
 }
 
@@ -48,13 +50,23 @@ Move-Item -LiteralPath "$foobarPackage.zip" -Destination $foobarPackage
 Compress-Archive -Path (Join-Path $pluginStage '*') -DestinationPath "$pluginPackage.zip"
 Move-Item -LiteralPath "$pluginPackage.zip" -Destination $pluginPackage
 
-Copy-Item -LiteralPath $foobarPackage, $pluginPackage -Destination $releaseStage
+$releaseFiles = @($foobarPackage, $pluginPackage)
+if (-not $SkipInstaller) {
+    $installerArguments = @{}
+    if ($ISCCPath) { $installerArguments.ISCCPath = $ISCCPath }
+    & (Join-Path $PSScriptRoot 'build-installer.ps1') @installerArguments
+    $setup = Join-Path $dist "$assetStem-$version-setup.exe"
+    if (-not (Test-Path -LiteralPath $setup)) { throw "Installer was not generated: $setup" }
+    $releaseFiles += $setup
+}
+
+Copy-Item -LiteralPath $releaseFiles -Destination $releaseStage
 Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md'), (Join-Path $repoRoot 'LICENSE'), (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Destination $releaseStage
 Compress-Archive -Path (Join-Path $releaseStage '*') -DestinationPath (Join-Path $dist "$assetStem-$version-release.zip")
 
 $sourceEntries = @(
     '.gitignore', 'CHANGELOG.md', 'CONTRIBUTING.md', 'LICENSE', 'README.md',
-    'SECURITY.md', 'THIRD_PARTY_NOTICES.md', 'betterncm-plugin', 'docs',
+    'SECURITY.md', 'THIRD_PARTY_NOTICES.md', 'betterncm-plugin', 'docs', 'installer',
     'foobar-component', 'scripts', 'tools'
 )
 foreach ($entry in $sourceEntries) {

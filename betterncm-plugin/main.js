@@ -53,8 +53,10 @@
     if (status) status.textContent = state.status;
     if (source) {
       const current = state.current;
+      const quality = current && firstText(
+        current.soundQuality, current.destLevel);
       source.textContent = current
-        ? `${current.title || "未知曲目"} / ${current.format || "自动识别"} / ${current.sourceKind}`
+        ? `${current.title || "未知曲目"} / ${current.format || "自动识别"} / ${quality || "未标记音质"} / ${current.sourceKind}`
         : "等待网易云加载曲目";
     }
     if (counters) counters.textContent = `${state.commandsSent.toLocaleString()} 条控制命令`;
@@ -91,7 +93,7 @@
     sendFields([
       "LOAD", current.sessionId, current.source, current.format,
       current.title, current.artist, current.album, current.durationMs,
-      current.playId,
+      current.playId, current.soundQuality, current.destLevel,
     ]);
   }
 
@@ -250,6 +252,80 @@
     return "";
   }
 
+  function nestedTextByKeys(root, keys) {
+    if (!root || typeof root !== "object") return "";
+    const wanted = new Set(keys);
+    const seen = new WeakSet();
+    const queue = [{ value: root, depth: 0 }];
+    let visited = 0;
+    while (queue.length && visited++ < 256) {
+      const item = queue.shift();
+      const value = item.value;
+      if (!value || typeof value !== "object" || seen.has(value)) continue;
+      seen.add(value);
+      let propertyNames;
+      try {
+        propertyNames = Object.keys(value);
+      } catch (_) {
+        continue;
+      }
+      for (const name of propertyNames) {
+        let child;
+        try {
+          child = value[name];
+        } catch (_) {
+          continue;
+        }
+        if (wanted.has(name)) {
+          const text = firstText(child);
+          if (text) return text;
+        }
+        if (item.depth < 4 && child && typeof child === "object") {
+          queue.push({ value: child, depth: item.depth + 1 });
+        }
+      }
+    }
+    return "";
+  }
+
+  function playerQualityFromUi() {
+    // CloudMusic 3.1.38 does not always include the selected quality in the
+    // audioplayer.load payload. Its mini-player still exposes the effective
+    // quality as a visible tag next to the playback controls. Only accept the
+    // exact Master label and only near the active play button, so a quality
+    // option elsewhere on the page cannot accidentally enable AI processing.
+    const playButton = document.getElementById("btn_pc_minibar_play");
+    if (!playButton || typeof playButton.getBoundingClientRect !== "function") return "";
+    const playRect = playButton.getBoundingClientRect();
+    if (playRect.width <= 0 || playRect.height <= 0) return "";
+
+    let scope = playButton;
+    for (let depth = 0; depth < 8 && scope; depth++, scope = scope.parentElement) {
+      let candidates;
+      try {
+        candidates = scope.querySelectorAll(
+          '[role="menuitem"], [title], [aria-label], button, a, span');
+      } catch (_) {
+        continue;
+      }
+      for (const element of candidates) {
+        const labels = [
+          element.textContent,
+          element.getAttribute && element.getAttribute("title"),
+          element.getAttribute && element.getAttribute("aria-label"),
+        ].map(value => firstText(value));
+        if (!labels.some(value => value === "超清母带" || value === "Tag: 超清母带")) continue;
+        const rect = element.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 &&
+            Math.abs((rect.top + rect.bottom) / 2 -
+              (playRect.top + playRect.bottom) / 2) <= 160) {
+          return "jymaster";
+        }
+      }
+    }
+    return "";
+  }
+
   function artistText(track) {
     const artists = track && (track.artists || track.ar || track.resourceArtists);
     if (!Array.isArray(artists)) return firstText(track && track.artist, track && track.author);
@@ -313,6 +389,15 @@
       track && track.albumName, playing.albumName);
     const durationMs = normalizeDurationMs(options.duration ||
       (track && (track.duration || track.dt)) || playing.duration);
+    // 3.1.38 has emitted these fields both directly and inside a nested load
+    // options object. Keep the direct fast path, then perform a bounded,
+    // cycle-safe lookup rather than depending on one private object layout.
+    const playerQuality = playerQualityFromUi();
+    const soundQuality = firstText(options.soundQuality,
+      nestedTextByKeys(parameters, ["soundQuality"]), playerQuality).toLowerCase();
+    const destLevel = firstText(options.destLevel, options.level,
+      nestedTextByKeys(parameters, ["destLevel"]),
+      nestedTextByKeys(parameters, ["level"]), playerQuality).toLowerCase();
     const sessionId = `s${Date.now().toString(36)}${(++state.sessionSequence).toString(36)}`;
 
     state.current = {
@@ -325,6 +410,8 @@
       artist,
       album,
       durationMs,
+      soundQuality,
+      destLevel,
       positionMs: 0,
       playing: false,
       paused: false,
@@ -332,7 +419,8 @@
     sendLoad(state.current);
     setStatus("已捕获曲目源，等待播放命令");
     log("捕获 audioplayer.load", {
-      sessionId, playId, format: state.current.format, sourceKind: state.current.sourceKind,
+      sessionId, playId, format: state.current.format,
+      soundQuality, destLevel, sourceKind: state.current.sourceKind,
     });
   }
 

@@ -1,5 +1,6 @@
 .vs/
 dist/
+installer/build/
 .local-test-backup/
 deps/
 **/build/

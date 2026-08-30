@@ -345,6 +345,10 @@ void handleLoad(const std::vector<std::string>& fields) {
     descriptor.album = fields[6];
     descriptor.durationSeconds = std::max(0.0, durationMs / 1000.0);
     descriptor.playId = fields[8];
+    // Optional since protocol v2.1. Keeping the original nine fields valid
+    // lets an updated component continue to work with the released plugin.
+    if (fields.size() > 9) descriptor.soundQuality = fields[9];
+    if (fields.size() > 10) descriptor.destLevel = fields[10];
     rememberTrack(descriptor);
 
     std::string oldSession;
@@ -368,7 +372,14 @@ void handleLoad(const std::vector<std::string>& fields) {
     if (!oldSession.empty() && oldSession != descriptor.sessionId) {
         queueMainAction(MainAction{MainActionKind::StopSession, oldSession, 0, 0});
     }
-    logSession("NCM Bridge v2: loaded session ", descriptor.sessionId);
+    pfc::string8 message;
+    message << "NCM Bridge v2: loaded session " << descriptor.sessionId.c_str()
+            << " (soundQuality="
+            << (descriptor.soundQuality.empty() ? "unreported" : descriptor.soundQuality.c_str())
+            << ", destLevel="
+            << (descriptor.destLevel.empty() ? "unreported" : descriptor.destLevel.c_str())
+            << ")";
+    console::print(message);
 }
 
 void handlePlay(const std::vector<std::string>& fields) {

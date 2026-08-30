@@ -71,7 +71,9 @@
     <ClCompile Include="bridge.cpp" />
     <ClCompile Include="component.cpp" />
     <ClCompile Include="input_stream.cpp" />
+    <ClCompile Include="ncm_master_ai.cpp" />
     <ClInclude Include="bridge.h" />
+    <ClInclude Include="ncm_master_ai.h" />
     <ClInclude Include="stdafx.h" />
   </ItemGroup>
   <ItemGroup>
