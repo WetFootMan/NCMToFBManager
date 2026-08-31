@@ -32,7 +32,7 @@ if (-not $ISCCPath -or -not (Test-Path -LiteralPath $ISCCPath)) {
 }
 
 $requiredFiles = @(
-    (Join-Path $dist 'FiosLivetube-NCMtoFB-0.2.1.plugin'),
+    (Join-Path $dist 'FiosLivetube-NCMtoFB-0.2.2.plugin'),
     (Join-Path $repoRoot 'betterncm-plugin\main.js'),
     (Join-Path $repoRoot 'betterncm-plugin\manifest.json'),
     (Join-Path $repoRoot 'foobar-component\build\Release\foo_ncm_pcm_bridge.dll')
@@ -89,9 +89,9 @@ if ($TestBuild) { $arguments = @('/DTEST_BUILD=1') + $arguments }
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
 
 $outputName = if ($TestBuild) {
-    'FiosLivetube-NCMtoFB-0.2.1-setup-test.exe'
+    'FiosLivetube-NCMtoFB-0.2.2-setup-test.exe'
 } else {
-    'FiosLivetube-NCMtoFB-0.2.1-setup.exe'
+    'FiosLivetube-NCMtoFB-0.2.2-setup.exe'
 }
 $output = Join-Path $dist $outputName
 if (-not (Test-Path -LiteralPath $output)) { throw "Expected installer not found: $output" }

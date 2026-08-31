@@ -536,7 +536,7 @@
       if (state.current) sendClear(state.current);
       state.current = null;
       setStatus(source && /\.ncm(?:$|[?#])/i.test(source)
-        ? "本地 .ncm 暂未接入 0.2.1 流式解码，保留网易云原声"
+        ? "本地 .ncm 暂未接入当前源流桥接，保留网易云原声"
         : "当前曲目没有可交给 foobar2000 的音频源");
       renderStatus();
       return;
@@ -776,7 +776,7 @@
         .nfpb-note { opacity:.72; font-size:13px; }
       </style>
       <div class="nfpb">
-        <h2>FiosLivetube-NCMtoFB 0.2.1</h2>
+        <h2>FiosLivetube-NCMtoFB 0.2.2</h2>
         <div class="nfpb-card">
           <div class="nfpb-row"><span>状态</span><strong data-role="status"></strong></div>
           <div class="nfpb-row"><span>当前音频源</span><span data-role="source"></span></div>
@@ -787,7 +787,7 @@
           <label>foobar2000 路径<input data-role="foobar-path"></label>
           <label>暂停后释放独占设备的等待时间（毫秒）<input data-role="pause-hold" type="number" min="0" max="60000" step="500"></label>
           <p class="nfpb-note">暂停会立即生效；默认继续占用设备 5 秒。5 秒内恢复无需重开音频流，超过后执行停止并释放设备。</p>
-          <p class="nfpb-note">0.2.1 传输曲目源和控制命令，原始压缩流由 foobar2000 解码，不再传输 48 kHz PCM。</p>
+          <p class="nfpb-note">当前版本传输曲目源和控制命令，原始压缩流由 foobar2000 解码，不再传输 48 kHz PCM。</p>
         </div>
       </div>`;
     state.configRoot = root;
@@ -819,7 +819,7 @@
       if (state.enabled) connect();
       else setStatus("桥接已关闭");
     } catch (error) {
-      warn("0.2.1 初始化失败", error);
+      warn("0.2.2 初始化失败", error);
       setStatus(`初始化失败：${error && error.message ? error.message : error}`);
     }
   });

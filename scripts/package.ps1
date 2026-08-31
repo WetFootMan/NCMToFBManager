@@ -9,7 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$version = '0.2.1'
+$version = '0.2.2'
 $assetStem = 'FiosLivetube-NCMtoFB'
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $dist = Join-Path $repoRoot 'dist'
@@ -36,8 +36,9 @@ $stage = Join-Path $dist '_stage'
 $foobarStage = Join-Path $stage 'foobar'
 $pluginStage = Join-Path $stage 'plugin'
 $releaseStage = Join-Path $stage 'release'
+$diagnosticStage = Join-Path $releaseStage 'tools'
 $sourceStage = Join-Path $stage "$assetStem-$version"
-New-Item -ItemType Directory -Path $foobarStage, $pluginStage, $releaseStage, $sourceStage | Out-Null
+New-Item -ItemType Directory -Path $foobarStage, $pluginStage, $releaseStage, $diagnosticStage, $sourceStage | Out-Null
 
 Copy-Item -LiteralPath $dll -Destination (Join-Path $foobarStage 'foo_ncm_pcm_bridge.dll')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'betterncm-plugin\main.js') -Destination $pluginStage
@@ -62,6 +63,11 @@ if (-not $SkipInstaller) {
 
 Copy-Item -LiteralPath $releaseFiles -Destination $releaseStage
 Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md'), (Join-Path $repoRoot 'LICENSE'), (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Destination $releaseStage
+Copy-Item -LiteralPath `
+    (Join-Path $repoRoot 'tools\capture-audio-dropout.cmd'), `
+    (Join-Path $repoRoot 'tools\capture-audio-dropout.ps1'), `
+    (Join-Path $repoRoot 'tools\FiosAudioDropout.wprp') `
+    -Destination $diagnosticStage
 Compress-Archive -Path (Join-Path $releaseStage '*') -DestinationPath (Join-Path $dist "$assetStem-$version-release.zip")
 
 $sourceEntries = @(

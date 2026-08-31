@@ -3,7 +3,7 @@
   "name": "FiosLivetube-NCMtoFB",
   "slug": "NCMFoobarPCMBridge",
   "type": "extension",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": "fiocadny",
   "description": "将网易云音乐的曲目源、音质级别与播放控制交给 foobar2000，由 foobar2000 解码并输出",
   "betterncm_version": ">=1.0.0",

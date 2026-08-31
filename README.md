@@ -2,13 +2,13 @@
 
 让网易云音乐 Windows 客户端继续作为操作界面，但把实际可听的音频交给 foobar2000 打开、解码并输出。
 
-0.2.1 不传输网易云解码后的 PCM。BetterNCM 插件从网易云内部播放调用中取得当前音频源、音质级别与播放命令，通过本机 WebSocket 发给 foobar2000 组件；组件再调用 foobar2000 自己的输入解码器读取原始压缩流。网易云仍保留一个静音的“影子播放”会话，用于维持客户端 UI、播放进度和内部状态。
+当前版本不传输网易云解码后的 PCM。BetterNCM 插件从网易云内部播放调用中取得当前音频源、音质级别与播放命令，通过本机 WebSocket 发给 foobar2000 组件；组件再调用 foobar2000 自己的输入解码器读取原始压缩流。网易云仍保留一个静音的“影子播放”会话，用于维持客户端 UI、播放进度和内部状态。
 
 ## 一键安装（推荐）
 
 要求 Windows 10/11 x64。已验证并建议使用网易云音乐 `3.1.38.205386` x64 和 foobar2000 `2.25.10` x64。
 
-1. 从 [v0.2.1 Release](https://github.com/fiocadny/FiosLivetube-NCMtoFB/releases/tag/v0.2.1) 下载 `FiosLivetube-NCMtoFB-0.2.1-setup.exe` 和 `SHA256SUMS.txt`，先核对 SHA-256。
+1. 从 [v0.2.2 Release](https://github.com/fiocadny/FiosLivetube-NCMtoFB/releases/tag/v0.2.2) 下载 `FiosLivetube-NCMtoFB-0.2.2-setup.exe` 和 `SHA256SUMS.txt`，先核对 SHA-256。
 2. 保存尚未落盘的播放器配置，然后运行安装器并允许 UAC 管理员权限。
 3. 若检测到的播放器版本不同于已验证版本，请根据安装器提示选择取消或自行承担风险继续。
 4. 安装完成后启动 foobar2000 和网易云音乐，直接在网易云界面点击播放。
@@ -28,7 +28,7 @@
 - 本项目不支持任何解灰，所有权限均来自网易云音乐NCM原生
 - 本项目不支持网易云音乐NCM的环绕声、全景声等超过2声道的解码
 
-## 0.2.1 工作状态
+## 0.2.2 工作状态
 
 - 开发与构建基线：网易云音乐 `3.1.38.205386`、foobar2000 `2.25.10 x64`、Windows。
 - 支持网易云暴露出的 HTTP/HTTPS 音频地址，以及普通的本地绝对路径。
@@ -46,9 +46,9 @@
 
 网易云内部接口不是公开稳定 API。其他网易云版本可能可用，但不能视为已经验证。
 
-## 0.2.2 短暂断音诊断（开发中）
+## 0.2.2 短暂断音修复与诊断
 
-针对“foobar2000 波形连续，但实际声音偶发中断不到一秒”的问题，0.2.2 开发版加入了默认关闭的跨层诊断。使用 0.2.2 诊断组件重启 foobar2000 后，双击 `tools\capture-audio-dropout.cmd`；听到断音时立即在抓取窗口按 Enter，即可在 `%LOCALAPPDATA%\FiosLivetube-NCMtoFB\diagnostics\captures` 生成诊断 ZIP。
+针对“foobar2000 波形连续，但实际声音偶发中断不到一秒”的问题，0.2.2 会就地吸收播放期间同曲同音质的重复 LOAD，避免无意义地释放并重建 foobar2000 输出流；真实换曲、音质或编码变化仍会正常重建解码链。版本同时提供默认关闭的跨层诊断：重启 foobar2000 后，双击安装目录或 release ZIP 内的 `tools\capture-audio-dropout.cmd`；听到断音时立即在抓取窗口按 Enter，即可在 `%LOCALAPPDATA%\FiosLivetube-NCMtoFB\diagnostics\captures` 生成诊断 ZIP。
 
 抓取器不会保存 PCM 音频、歌曲内容或网易云的带签名资源 URL。完整使用方法、诊断包字段与判读规则见 [`docs/audio-dropout-diagnostics.md`](docs/audio-dropout-diagnostics.md)。
 
@@ -59,13 +59,13 @@
 - `scripts/`：Windows 构建和发布包脚本。
 - `docs/architecture.md`：线协议、播放状态机、静音策略和 5 秒释放逻辑。
 
-组件 DLL 与 BetterNCM slug 中仍保留 `pcm_bridge` / `NCMFoobarPCMBridge` 旧名，以便从 0.1.0 平滑升级；0.2.1 的数据通道已经不传 PCM。
+组件 DLL 与 BetterNCM slug 中仍保留 `pcm_bridge` / `NCMFoobarPCMBridge` 旧名，以便从 0.1.0 平滑升级；自 0.2.0 起，数据通道已经不再传输 PCM。
 
 ## 手动安装
 
 1. 先安装 BetterNCM 1.3.4。
-2. 在 foobar2000 的 `Preferences > Components` 中安装 `foo_ncm_pcm_bridge-0.2.1.fb2k-component`，然后重启 foobar2000。
-3. 通过 BetterNCM 的本地插件安装功能安装 `FiosLivetube-NCMtoFB-0.2.1.plugin`。若当前 BetterNCM 版本没有该入口，可把 `.plugin` 文件放入 BetterNCM 的 `plugins` 目录后重启网易云音乐。
+2. 在 foobar2000 的 `Preferences > Components` 中安装 `foo_ncm_pcm_bridge-0.2.2.fb2k-component`，然后重启 foobar2000。
+3. 通过 BetterNCM 的本地插件安装功能安装 `FiosLivetube-NCMtoFB-0.2.2.plugin`。若当前 BetterNCM 版本没有该入口，可把 `.plugin` 文件放入 BetterNCM 的 `plugins` 目录后重启网易云音乐。
 4. 在插件设置中确认 foobar2000 可执行文件路径；“暂停后释放独占设备”默认是 `5000 ms`。
 
 组件会静音 Windows 中的 `cloudmusic.exe` 音频会话，防止网易云影子播放与 foobar2000 重叠。关闭桥接、切换到不支持的源或 WebSocket 断开时，组件恢复这些会话原来的静音状态。
@@ -117,7 +117,7 @@
 .\scripts\test-installer.ps1
 ```
 
-已启动装有 0.2.1 组件的 foobar2000 时，可用 Node.js 检查 v2 WebSocket 握手：
+已启动装有 0.2.2 组件的 foobar2000 时，可用 Node.js 检查 v2 WebSocket 握手：
 
 ```powershell
 node .\tools\test-websocket.js
@@ -133,7 +133,7 @@ node .\tools\test-websocket.js "D:\Music\test.flac"
 
 - 这是单向桥接：foobar2000 自己的播放按钮、进度条和切歌操作不会反向控制网易云。
 - 不同步歌单、歌词、封面或完整媒体库；只传当前曲目的基础元数据。
-- 0.2.1 依赖网易云 `audioplayer.load` 暴露可直接读取的源。没有源、`orpheus:` 源和本地加密 `.ncm` 文件会退出桥接并保留网易云原声。
+- 当前版本依赖网易云 `audioplayer.load` 暴露可直接读取的源。没有源、`orpheus:` 源和本地加密 `.ncm` 文件会退出桥接并保留网易云原声。
 - “由 foobar2000 解码”不等于网易云完全停止内部解码；当前网易云仍运行静音的影子播放，以维持原生 UI 状态。
 - 在线签名地址可能过期。暂停超过 5 秒后的重开若遇到地址失效，需要在网易云重新加载该曲目。
 - 是否 bit-perfect 取决于源格式、foobar2000 解码器、DSP、ReplayGain 和输出设置。

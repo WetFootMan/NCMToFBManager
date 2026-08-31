@@ -1,4 +1,4 @@
-#define AppVersion "0.2.1"
+#define AppVersion "0.2.2"
 #define AppName "FiosLivetube-NCMtoFB"
 #define AppPublisher "Fio"
 #define AppURL "https://github.com/fiocadny/FiosLivetube-NCMtoFB"
@@ -36,7 +36,7 @@ SolidCompression=yes
 WizardStyle=modern
 SetupLogging=yes
 CloseApplications=force
-RestartApplications=yes
+RestartApplications=no
 Uninstallable=yes
 CreateUninstallRegKey=yes
 UninstallDisplayName={#AppName} {#AppVersion}
@@ -54,6 +54,13 @@ InfoAfterFile=README-installer.md
 Name: "chinesesimp"; MessagesFile: "build\ChineseSimplified.isl"
 
 [Files]
+Source: "build\payload\BetterNCMII.dll"; DestName: "deploy-BetterNCMII.dll"; Flags: dontcopy noencryption
+Source: "build\payload\FiosLivetube-NCMtoFB-{#AppVersion}.plugin"; DestName: "deploy-FiosLivetube-NCMtoFB.plugin"; Flags: dontcopy noencryption
+Source: "build\payload\main.js"; DestName: "deploy-plugin-main.js"; Flags: dontcopy noencryption
+Source: "build\payload\manifest.json"; DestName: "deploy-plugin-manifest.json"; Flags: dontcopy noencryption
+Source: "build\payload\plugin.path.meta"; DestName: "deploy-plugin.path.meta"; Flags: dontcopy noencryption
+Source: "build\payload\foo_ncm_pcm_bridge.dll"; DestName: "deploy-foo_ncm_pcm_bridge.dll"; Flags: dontcopy noencryption
+Source: "build\payload\VC_redist.x64.exe"; DestName: "deploy-VC_redist.x64.exe"; Flags: dontcopy noencryption
 Source: "build\payload\BetterNCMII.dll"; DestDir: "{app}\payload"; Flags: ignoreversion
 Source: "build\payload\FiosLivetube-NCMtoFB-{#AppVersion}.plugin"; DestDir: "{app}\payload"; Flags: ignoreversion
 Source: "build\payload\main.js"; DestDir: "{app}\payload"; DestName: "plugin-main.js"; Flags: ignoreversion
@@ -65,11 +72,17 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README-installer.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "payload-ready.txt"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: DeployExternalFiles
+Source: "..\tools\capture-audio-dropout.cmd"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\tools\capture-audio-dropout.ps1"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\tools\FiosAudioDropout.wprp"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "payload-ready.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\项目说明"; Filename: "{app}\README.md"
 Name: "{group}\安全卸载 FiosLivetube-NCMtoFB"; Filename: "{uninstallexe}"
+
+[UninstallDelete]
+Type: dirifempty; Name: "{app}"
 
 [Code]
 const
@@ -98,6 +111,13 @@ var
   DetectionPage: TOutputMsgMemoWizardPage;
   CompatibilityRiskPage: TInputOptionWizardPage;
   ExternalDeploymentDone: Boolean;
+  DeploymentPayloadReady: Boolean;
+  SetupCompleted: Boolean;
+  AppDirectoryCreatedByDeployment: Boolean;
+  PreviousInstallationSnapshotReady: Boolean;
+  PreviousSnapshotRoot: String;
+  PreviousSnapshotManifest: String;
+  PreviousSnapshotState: String;
   UninstallTestMode: Boolean;
   VcRuntimeRestartRequired: Boolean;
 
@@ -291,6 +311,10 @@ end;
 function InitializeSetup: Boolean;
 begin
   ExternalDeploymentDone := False;
+  DeploymentPayloadReady := False;
+  SetupCompleted := False;
+  AppDirectoryCreatedByDeployment := False;
+  PreviousInstallationSnapshotReady := False;
   UnsupportedConsentByParameter :=
     CompareText(ExpandConstant('{param:ALLOWUNSUPPORTED|0}'), '1') = 0;
 
@@ -409,15 +433,30 @@ end;
 function ExternalSource(Index: Integer): String;
 begin
   case Index of
-    1: Result := ExpandConstant('{app}\payload\BetterNCMII.dll');
-    2: Result := ExpandConstant('{app}\payload\FiosLivetube-NCMtoFB-{#AppVersion}.plugin');
-    3: Result := ExpandConstant('{app}\payload\plugin-main.js');
-    4: Result := ExpandConstant('{app}\payload\plugin-manifest.json');
-    5: Result := ExpandConstant('{app}\payload\plugin.path.meta');
-    6: Result := ExpandConstant('{app}\payload\foo_ncm_pcm_bridge.dll');
+    1: Result := ExpandConstant('{tmp}\deploy-BetterNCMII.dll');
+    2: Result := ExpandConstant('{tmp}\deploy-FiosLivetube-NCMtoFB.plugin');
+    3: Result := ExpandConstant('{tmp}\deploy-plugin-main.js');
+    4: Result := ExpandConstant('{tmp}\deploy-plugin-manifest.json');
+    5: Result := ExpandConstant('{tmp}\deploy-plugin.path.meta');
+    6: Result := ExpandConstant('{tmp}\deploy-foo_ncm_pcm_bridge.dll');
   else
     Result := '';
   end;
+end;
+
+function ShouldInjectDeploymentFailure(Index: Integer): Boolean;
+begin
+  #ifdef TEST_BUILD
+  Result := IsTestMode and
+    (StrToIntDef(ExpandConstant('{param:FAILDEPLOYAFTER|0}'), 0) = Index);
+  #else
+  Result := False;
+  #endif
+end;
+
+function ManagedBackupPath(Index: Integer): String;
+begin
+  Result := AddBackslash(BackupRoot) + ExternalId(Index) + '.original';
 end;
 
 procedure InitializeStatePaths;
@@ -447,7 +486,7 @@ begin
     ((InstalledVersionText[1] = 'v') or (InstalledVersionText[1] = 'V')) then
     Delete(InstalledVersionText, 1, 1);
   if not GetVersionNumbersString(
-    ExpandConstant('{app}\payload\VC_redist.x64.exe'), BundledVersionText) then
+    ExpandConstant('{tmp}\deploy-VC_redist.x64.exe'), BundledVersionText) then
     Exit;
   if not StrToVersion(InstalledVersionText, InstalledVersion) then
     Exit;
@@ -464,7 +503,7 @@ begin
   if IsTestMode or IsBundledVCRuntimeInstalled then
     Exit;
 
-  RuntimeInstaller := ExpandConstant('{app}\payload\VC_redist.x64.exe');
+  RuntimeInstaller := ExpandConstant('{tmp}\deploy-VC_redist.x64.exe');
   if not Exec(RuntimeInstaller, '/install /passive /norestart', '', SW_SHOW,
     ewWaitUntilTerminated, ResultCode) then
     RaiseException('无法启动 Microsoft Visual C++ x64 运行库安装程序。');
@@ -518,6 +557,35 @@ begin
   Result := (Index >= 2) and (Index <= FileRecordCount);
 end;
 
+function RollBackUnrecordedFile(const Destination, BackupPath, OriginalHash,
+  SourceHash: String): Boolean;
+begin
+  Result := True;
+  if BackupPath <> '' then
+  begin
+    if FileExists(Destination) and
+      (CompareText(GetSHA256OfFile(Destination), OriginalHash) = 0) then
+    begin
+      DeleteFile(BackupPath);
+      Exit;
+    end;
+    Result := FileExists(BackupPath) and
+      (CompareText(GetSHA256OfFile(BackupPath), OriginalHash) = 0) and
+      AtomicCopy(BackupPath, Destination, OriginalHash);
+    if Result then
+      DeleteFile(BackupPath);
+    Exit;
+  end;
+
+  if FileExists(Destination) then
+  begin
+    if CompareText(GetSHA256OfFile(Destination), SourceHash) <> 0 then
+      Result := False
+    else
+      Result := DeleteFile(Destination);
+  end;
+end;
+
 function InstallOwnedFile(Index: Integer): Boolean;
 var
   Id: String;
@@ -554,12 +622,14 @@ begin
         Log('Preserved identical shared file: ' + Destination);
       end;
       Result := WriteState(Id, Destination, Mode, '', SourceHash, DestinationHash);
+      if not Result then
+        DeleteIniSection(Id, StatePath);
       Exit;
     end;
 
     if not ForceDirectories(BackupRoot) then
       Exit;
-    BackupPath := AddBackslash(BackupRoot) + Id + '.original';
+    BackupPath := ManagedBackupPath(Index);
     DeleteFile(BackupPath);
     if not CopyFile(Destination, BackupPath, False) then
       Exit;
@@ -578,13 +648,64 @@ begin
     OriginalHash := '';
   end;
 
-  if not WriteState(Id, Destination, Mode, BackupPath, SourceHash, OriginalHash) then
-    Exit;
   if not AtomicCopy(Source, Destination, SourceHash) then
+  begin
+    RollBackUnrecordedFile(Destination, BackupPath, OriginalHash, SourceHash);
     Exit;
+  end;
+  if not WriteState(Id, Destination, Mode, BackupPath, SourceHash, OriginalHash) then
+  begin
+    if RollBackUnrecordedFile(Destination, BackupPath, OriginalHash, SourceHash) then
+      DeleteIniSection(Id, StatePath);
+    Exit;
+  end;
 
   Log('Installed owned file (' + Mode + '): ' + Destination);
   Result := True;
+end;
+
+function CanRestoreStateRecord(const Id: String): Boolean;
+var
+  Destination: String;
+  Mode: String;
+  BackupPath: String;
+  InstalledHash: String;
+  OriginalHash: String;
+  CompletedInstall: Boolean;
+begin
+  Result := True;
+  Destination := GetIniString(Id, 'Destination', '', StatePath);
+  Mode := GetIniString(Id, 'Mode', '', StatePath);
+  BackupPath := GetIniString(Id, 'Backup', '', StatePath);
+  InstalledHash := GetIniString(Id, 'InstalledHash', '', StatePath);
+  OriginalHash := GetIniString(Id, 'OriginalHash', '', StatePath);
+  CompletedInstall := CompareText(GetIniString('Meta', 'Completed', '0', StatePath), '1') = 0;
+
+  if (Destination = '') or (Mode = '') or (CompareText(Mode, 'preserved') = 0) then
+    Exit;
+  if (CompareText(Mode, 'created') <> 0) and
+    (CompareText(Mode, 'adopted') <> 0) and
+    (CompareText(Mode, 'replaced') <> 0) and
+    (CompareText(Mode, 'adopted-replaced') <> 0) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  if FileExists(Destination) and
+    ((InstalledHash = '') or
+     (CompareText(GetSHA256OfFile(Destination), InstalledHash) <> 0)) then
+  begin
+    Log('Restore preflight preserves externally modified file: ' + Destination);
+    Result := False;
+    Exit;
+  end;
+  if (CompareText(Mode, 'replaced') = 0) or
+    ((CompareText(Mode, 'adopted-replaced') = 0) and (not CompletedInstall)) then
+  begin
+    Result := (BackupPath <> '') and FileExists(BackupPath) and
+      (OriginalHash <> '') and
+      (CompareText(GetSHA256OfFile(BackupPath), OriginalHash) = 0);
+  end;
 end;
 
 function RestoreStateRecord(const Id: String): Boolean;
@@ -667,6 +788,15 @@ begin
   if not FileExists(StatePath) then
     Exit;
 
+  for Index := 1 to FileRecordCount do
+  begin
+    if not CanRestoreStateRecord(ExternalId(Index)) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+
   for Index := FileRecordCount downto 1 do
   begin
     RecordResult := RestoreStateRecord(ExternalId(Index));
@@ -691,35 +821,282 @@ begin
   RemoveDir(BetterNcmDataRoot);
 end;
 
+function CapturePreviousInstallation: Boolean;
+var
+  Index: Integer;
+  Id: String;
+  Destination: String;
+  DestinationCopy: String;
+  DestinationHash: String;
+  StateDestination: String;
+  StateBackup: String;
+  BackupPath: String;
+  BackupCopy: String;
+  BackupHash: String;
+  StateHash: String;
+begin
+  Result := False;
+  PreviousInstallationSnapshotReady := False;
+  if not FileExists(StatePath) then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  if CompareText(GetIniString('Meta', 'Completed', '0', StatePath), '1') <> 0 then
+  begin
+    Log('Previous installation state is incomplete; refusing to replace it.');
+    Exit;
+  end;
+
+  for Index := 1 to FileRecordCount do
+  begin
+    Id := ExternalId(Index);
+    if not CanRestoreStateRecord(Id) then
+      Exit;
+    StateDestination := GetIniString(Id, 'Destination', '', StatePath);
+    if CompareText(ExpandFileName(StateDestination),
+      ExpandFileName(ExternalDestination(Index))) <> 0 then
+    begin
+      Log('Previous installation destination does not match the detected host: ' +
+        StateDestination);
+      Exit;
+    end;
+    StateBackup := GetIniString(Id, 'Backup', '', StatePath);
+    if (StateBackup <> '') and
+      (CompareText(ExpandFileName(StateBackup),
+       ExpandFileName(ManagedBackupPath(Index))) <> 0) then
+    begin
+      Log('Previous installation backup is outside the managed backup path: ' +
+        StateBackup);
+      Exit;
+    end;
+  end;
+
+  { Keep the transaction snapshot outside Setup's temporary directory. If an
+    exceptional rollback cannot complete, these verified copies must survive
+    process shutdown instead of being erased with other temporary files. }
+  PreviousSnapshotRoot := ExpandConstant('{app}\upgrade-rollback');
+  PreviousSnapshotManifest := AddBackslash(PreviousSnapshotRoot) + 'snapshot.ini';
+  PreviousSnapshotState := AddBackslash(PreviousSnapshotRoot) + 'install-state.ini';
+  DelTree(PreviousSnapshotRoot, True, True, True);
+  if not ForceDirectories(PreviousSnapshotRoot) then
+    Exit;
+
+  StateHash := GetSHA256OfFile(StatePath);
+  if (StateHash = '') or (not CopyFile(StatePath, PreviousSnapshotState, False)) or
+    (CompareText(GetSHA256OfFile(PreviousSnapshotState), StateHash) <> 0) then
+    Exit;
+  if not SetIniString('Meta', 'StateHash', StateHash, PreviousSnapshotManifest) then
+    Exit;
+
+  for Index := 1 to FileRecordCount do
+  begin
+    Id := ExternalId(Index);
+    Destination := ExternalDestination(Index);
+    DestinationCopy := AddBackslash(PreviousSnapshotRoot) +
+      Format('external-%d.bin', [Index]);
+    if not SetIniString(Id, 'Destination', Destination, PreviousSnapshotManifest) then
+      Exit;
+    if FileExists(Destination) then
+    begin
+      DestinationHash := GetSHA256OfFile(Destination);
+      if (DestinationHash = '') or
+        (not CopyFile(Destination, DestinationCopy, False)) or
+        (CompareText(GetSHA256OfFile(DestinationCopy), DestinationHash) <> 0) or
+        (not SetIniBool(Id, 'DestinationExists', True, PreviousSnapshotManifest)) or
+        (not SetIniString(Id, 'DestinationHash', DestinationHash,
+          PreviousSnapshotManifest)) then
+        Exit;
+    end
+    else if not SetIniBool(Id, 'DestinationExists', False,
+      PreviousSnapshotManifest) then
+      Exit;
+
+    BackupPath := ManagedBackupPath(Index);
+    BackupCopy := AddBackslash(PreviousSnapshotRoot) +
+      Format('backup-%d.bin', [Index]);
+    if not SetIniString(Id, 'BackupPath', BackupPath, PreviousSnapshotManifest) then
+      Exit;
+    if FileExists(BackupPath) then
+    begin
+      BackupHash := GetSHA256OfFile(BackupPath);
+      if (BackupHash = '') or (not CopyFile(BackupPath, BackupCopy, False)) or
+        (CompareText(GetSHA256OfFile(BackupCopy), BackupHash) <> 0) or
+        (not SetIniBool(Id, 'BackupExists', True, PreviousSnapshotManifest)) or
+        (not SetIniString(Id, 'BackupHash', BackupHash,
+          PreviousSnapshotManifest)) then
+        Exit;
+    end
+    else if not SetIniBool(Id, 'BackupExists', False,
+      PreviousSnapshotManifest) then
+      Exit;
+  end;
+
+  PreviousInstallationSnapshotReady := True;
+  Result := True;
+end;
+
+function RestorePreviousInstallation: Boolean;
+var
+  Index: Integer;
+  Id: String;
+  Destination: String;
+  DestinationCopy: String;
+  DestinationHash: String;
+  BackupPath: String;
+  BackupCopy: String;
+  BackupHash: String;
+  StateHash: String;
+begin
+  Result := False;
+  if not PreviousInstallationSnapshotReady then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  for Index := 1 to FileRecordCount do
+  begin
+    Id := ExternalId(Index);
+    Destination := GetIniString(Id, 'Destination', '', PreviousSnapshotManifest);
+    if CompareText(ExpandFileName(Destination),
+      ExpandFileName(ExternalDestination(Index))) <> 0 then
+      Exit;
+    if GetIniBool(Id, 'DestinationExists', False,
+      PreviousSnapshotManifest) then
+    begin
+      DestinationCopy := AddBackslash(PreviousSnapshotRoot) +
+        Format('external-%d.bin', [Index]);
+      DestinationHash := GetIniString(Id, 'DestinationHash', '',
+        PreviousSnapshotManifest);
+      if (DestinationHash = '') or (not FileExists(DestinationCopy)) or
+        (CompareText(GetSHA256OfFile(DestinationCopy), DestinationHash) <> 0) then
+        Exit;
+      if (not FileExists(Destination)) or
+        (CompareText(GetSHA256OfFile(Destination), DestinationHash) <> 0) then
+        if not AtomicCopy(DestinationCopy, Destination, DestinationHash) then
+          Exit;
+    end
+    else if FileExists(Destination) and (not DeleteFile(Destination)) then
+      Exit;
+
+    BackupPath := GetIniString(Id, 'BackupPath', '', PreviousSnapshotManifest);
+    if CompareText(ExpandFileName(BackupPath),
+      ExpandFileName(ManagedBackupPath(Index))) <> 0 then
+      Exit;
+    if GetIniBool(Id, 'BackupExists', False, PreviousSnapshotManifest) then
+    begin
+      BackupCopy := AddBackslash(PreviousSnapshotRoot) +
+        Format('backup-%d.bin', [Index]);
+      BackupHash := GetIniString(Id, 'BackupHash', '', PreviousSnapshotManifest);
+      if (BackupHash = '') or (not FileExists(BackupCopy)) or
+        (CompareText(GetSHA256OfFile(BackupCopy), BackupHash) <> 0) then
+        Exit;
+      if (not FileExists(BackupPath)) or
+        (CompareText(GetSHA256OfFile(BackupPath), BackupHash) <> 0) then
+        if not AtomicCopy(BackupCopy, BackupPath, BackupHash) then
+          Exit;
+    end
+    else if FileExists(BackupPath) and (not DeleteFile(BackupPath)) then
+      Exit;
+  end;
+
+  StateHash := GetIniString('Meta', 'StateHash', '', PreviousSnapshotManifest);
+  if (StateHash = '') or (not FileExists(PreviousSnapshotState)) or
+    (CompareText(GetSHA256OfFile(PreviousSnapshotState), StateHash) <> 0) then
+    Exit;
+  if (not FileExists(StatePath)) or
+    (CompareText(GetSHA256OfFile(StatePath), StateHash) <> 0) then
+    if not AtomicCopy(PreviousSnapshotState, StatePath, StateHash) then
+      Exit;
+
+  RemoveEmptyExternalDirectories;
+  PreviousInstallationSnapshotReady := False;
+  DelTree(PreviousSnapshotRoot, True, True, True);
+  Result := True;
+end;
+
+function RollBackCurrentDeployment: Boolean;
+begin
+  if PreviousInstallationSnapshotReady then
+    Result := RestorePreviousInstallation
+  else
+  begin
+    Result := True;
+    if FileExists(StatePath) then
+    begin
+      SetIniString('Meta', 'Completed', '0', StatePath);
+      Result := RestoreAllExternalFiles;
+    end;
+    if Result then
+      RemoveEmptyExternalDirectories;
+  end;
+
+  if Result then
+  begin
+    ExternalDeploymentDone := False;
+    if AppDirectoryCreatedByDeployment then
+      RemoveDir(ExpandConstant('{app}'));
+  end;
+end;
+
 procedure DeployExternalFiles;
 var
   Index: Integer;
 begin
   if ExternalDeploymentDone then
     Exit;
-  ExternalDeploymentDone := True;
   InitializeStatePaths;
   EnsureVCRuntime;
 
-  if FileExists(StatePath) and (not RestoreAllExternalFiles) then
-    RaiseException('无法安全恢复上一版本的外部文件；安装已停止，备份仍保留在 ' + BackupRoot);
+  if FileExists(StatePath) then
+  begin
+    if not CapturePreviousInstallation then
+      RaiseException('无法创建上一版本的事务快照；安装未修改任何文件。');
+    ExternalDeploymentDone := True;
+    if not RestoreAllExternalFiles then
+    begin
+      if not RestorePreviousInstallation then
+        RaiseException('无法安全恢复上一版本，且事务快照回滚失败；状态仍保留在 ' +
+          PreviousSnapshotRoot);
+      ExternalDeploymentDone := False;
+      RaiseException('上一版本的外部文件仍被占用或已修改；安装已停止，上一版本保持不变。');
+    end;
+  end;
 
-  SetIniString('Meta', 'Version', '{#AppVersion}', StatePath);
-  SetIniString('Meta', 'NcmExe', NcmExe, StatePath);
-  SetIniString('Meta', 'FoobarExe', FoobarExe, StatePath);
-  SetIniString('Meta', 'FoobarProfileRoot', FoobarProfileRoot, StatePath);
-  SetIniString('Meta', 'BetterNcmDataRoot', BetterNcmDataRoot, StatePath);
-  SetIniBool('Meta', 'TestMode', IsTestMode, StatePath);
+  { From this point onward the state file belongs to the current setup run.
+    Failures before this point must leave an older completed install untouched. }
+  ExternalDeploymentDone := True;
+  if not DirExists(ExpandConstant('{app}')) then
+  begin
+    if not ForceDirectories(ExpandConstant('{app}')) then
+      RaiseException('无法创建安装目录：' + ExpandConstant('{app}'));
+    AppDirectoryCreatedByDeployment := True;
+  end;
+
+  if not (
+    SetIniString('Meta', 'Version', '{#AppVersion}', StatePath) and
+    SetIniString('Meta', 'NcmExe', NcmExe, StatePath) and
+    SetIniString('Meta', 'FoobarExe', FoobarExe, StatePath) and
+    SetIniString('Meta', 'FoobarProfileRoot', FoobarProfileRoot, StatePath) and
+    SetIniString('Meta', 'BetterNcmDataRoot', BetterNcmDataRoot, StatePath) and
+    SetIniBool('Meta', 'TestMode', IsTestMode, StatePath)) then
+    RaiseException('无法创建项目文件接管记录：' + StatePath);
 
   try
     for Index := 1 to FileRecordCount do
+    begin
       if not InstallOwnedFile(Index) then
         RaiseException('无法安全安装文件：' + ExternalDestination(Index));
+      if ShouldInjectDeploymentFailure(Index) then
+        RaiseException(Format('Injected test failure after external file %d.', [Index]));
+    end;
     if not SetIniString('Meta', 'Completed', '1', StatePath) then
       RaiseException('无法完成项目文件接管记录。');
   except
-    RestoreAllExternalFiles;
-    RemoveEmptyExternalDirectories;
+    if not RollBackCurrentDeployment then
+      Log('Setup rollback could not restore the previous deployment transaction.');
     RaiseException(GetExceptionMessage);
   end;
 end;
@@ -741,7 +1118,7 @@ procedure CloseHostApplications;
 var
   ResultCode: Integer;
 begin
-  if UninstallTestMode then
+  if IsTestMode or UninstallTestMode then
     Exit;
 
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM cloudmusic.exe /T', '', SW_HIDE,
@@ -756,6 +1133,63 @@ begin
   Sleep(800);
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Extracted: Integer;
+begin
+  Result := '';
+  NeedsRestart := False;
+  if DeploymentPayloadReady then
+    Exit;
+  try
+    Extracted := ExtractTemporaryFiles('{tmp}\deploy-*');
+    if Extracted <> 7 then
+      RaiseException(Format('部署载荷数量不正确：应为 7，实际为 %d。', [Extracted]));
+    DeploymentPayloadReady := True;
+  except
+    Result := '无法准备桥接部署载荷：' + GetExceptionMessage;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Failure: String;
+begin
+  if CurStep = ssInstall then
+  begin
+    try
+      if not DeploymentPayloadReady then
+        RaiseException('部署载荷尚未准备完成。');
+      CloseHostApplications;
+      DeployExternalFiles;
+    except
+      Failure := GetExceptionMessage;
+      Log('External deployment aborted Setup: ' + Failure);
+      SuppressibleMsgBox(
+        '桥接文件部署失败，安装已经回滚：' + #13#10#13#10 + Failure,
+        mbCriticalError, MB_OK, IDOK);
+      Abort;
+    end;
+  end
+  else if CurStep = ssDone then
+  begin
+    SetupCompleted := True;
+    PreviousInstallationSnapshotReady := False;
+    if PreviousSnapshotRoot <> '' then
+      DelTree(PreviousSnapshotRoot, True, True, True);
+  end;
+end;
+
+procedure DeinitializeSetup;
+begin
+  if ExternalDeploymentDone and (not SetupCompleted) then
+  begin
+    InitializeStatePaths;
+    if not RollBackCurrentDeployment then
+      Log('Setup rollback could not safely restore every external file; state was preserved.');
+  end;
+end;
+
 function InitializeUninstall: Boolean;
 begin
   Result := True;
@@ -767,15 +1201,29 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  HadState: Boolean;
+  RestoreSucceeded: Boolean;
+  RecoverySnapshot: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
     CloseHostApplications;
-    if not RestoreAllExternalFiles then
+    HadState := FileExists(StatePath);
+    RestoreSucceeded := RestoreAllExternalFiles;
+    RecoverySnapshot := ExpandConstant('{app}\upgrade-rollback');
+    if RestoreSucceeded and HadState then
+      DelTree(RecoverySnapshot, True, True, True)
+    else if not RestoreSucceeded then
       SuppressibleMsgBox(
         '部分文件已被其他程序修改或仍被占用，因此没有删除。备份和状态记录保留在：' +
         '' + #13#10 + ExpandConstant('{app}') + #13#10#13#10 +
         '这样可以避免误删用户或第三方文件。', mbInformation, MB_OK, IDOK);
+    if (not HadState) and DirExists(RecoverySnapshot) then
+      SuppressibleMsgBox(
+        '安装状态记录缺失，升级恢复快照已安全保留在：' + #13#10 +
+        RecoverySnapshot + #13#10#13#10 +
+        '请先保留该目录，不要手动删除恢复材料。', mbInformation, MB_OK, IDOK);
     RemoveEmptyExternalDirectories;
   end;
 end;
