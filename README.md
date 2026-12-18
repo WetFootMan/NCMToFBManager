@@ -49,7 +49,7 @@
 
 ### 使用步骤
 
-1. 从 GitHub Releases 下载 **`NcmToFBManager-0.2.3-win-x64.zip`**，并对照同目录 **`SHA256SUMS.txt`** 核对 SHA-256 哈希。
+1. 从 [GitHub Releases](https://github.com/WetFootMan/NCMToFBManager/releases) 下载 **`NcmToFBManager-0.2.3-win-x64.zip`**，并对照同页面 **`SHA256SUMS.txt`** 核对 SHA-256 哈希。
 2. 解压后右键以管理员身份运行 **`NcmToFBManager.exe`**（首次部署需要向播放器目录写入文件）。
 3. 进入左侧 **“设置”** 页确认网易云音乐与 foobar2000 路径（支持自动检测及便携版 foobar2000）。
 4. 回到 **“控制台”** 点击 **“安装并启用桥接”**；部署完成后文件常驻保留，日常可直接点击 **“停用桥接 / 启用桥接”** 热切换。
@@ -109,7 +109,7 @@
 powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
 ```
 
-产物位于 `dist/`：
+运行后会在**本地** `dist/` 目录生成以下文件（`dist/` 已被 `.gitignore` 忽略，**不会随源码提交到 Git 仓库根目录**；直接下载成品请前往 [GitHub Releases](https://github.com/WetFootMan/NCMToFBManager/releases)）：
 - `NcmToFBManager-0.2.3-win-x64.zip`（可直接对外分发的压缩包）
 - `NcmToFBManager.exe`（单文件程序本体）
 - `FiosLivetube-NCMtoFB-0.2.3-source.zip`（GPL-3.0 源码包）
