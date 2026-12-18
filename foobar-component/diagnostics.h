@@ -12,6 +12,32 @@ struct Metric {
     double value;
 };
 
+struct LiveAudioTelemetry {
+    float volumeDb = 0.0f;
+    bool muted = false;
+    bool playing = false;
+    bool paused = false;
+    float peakDbfs = -100.0f;
+    float rmsDbfs = -100.0f;
+    bool signalActive = false;
+    bool preVolume = true;
+    bool volumeLocked = false;
+};
+
+// Records that the local manager polled audio telemetry and ensures the live
+// output capture callback is armed on the main thread when needed.
+void notifyMeterPolled() noexcept;
+
+// Updates cached volume/playback state from the main thread.
+void initLiveStateOnMainThread() noexcept;
+void updateCachedVolume(float volumeDb) noexcept;
+void setManagedVolumeTarget(float volumeDb, bool muted) noexcept;
+void setVolumeLockEnabled(bool enabled) noexcept;
+void setApplyingManagedVolume(bool applying) noexcept;
+
+// Returns a thread-safe snapshot of foobar2000 volume and live PCM levels.
+LiveAudioTelemetry getLiveTelemetry() noexcept;
+
 // Diagnostics are opt-in. The capture script creates a fixed marker under
 // %LOCALAPPDATA%; marker contents are deliberately ignored so they cannot
 // redirect component output to an arbitrary path.

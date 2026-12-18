@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.3 - 2026-12-18
+
+- 重构管理器 `NcmToFBManager.exe` 为深色 Hi-Fi 控制台界面（侧边栏导航、状态卡片、40 段 LED 实时电平表），默认允许桥接，移除冗余版本校验弹窗拦截。
+- 新增跨独占模式（WASAPI Exclusive / ASIO）主音量旋钮控制、“锁定旋钮音量”防任务栏还原/切歌重置守护、以及实时数字电平（dBFS）与参考听音分贝（SPL dB）估算。
+- 新增“安装一次、随时热启停”机制：通过 `bridge.disabled` 状态标记与控制端口 `127.0.0.1:37392` `ENABLE 0|1` 命令实现秒级启用/停用桥接，无需反复删除文件或重启播放器。
+- 修复播放器或管理器退出后网易云音乐保持静音/无声问题：增加多端点 CoreAudio 会话与 Windows 持久化静音策略清理、调整关联关闭顺序（先关 `foobar2000` 再关 `cloudmusic`），并提供“解除网易云静音”一键修复。
+- 修复 foobar2000 2.1.5.0 等携带较旧 `MSVCP140.dll` 版本启动时的崩溃问题（通过 `_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR` 兼容构建）。
+- 升级 `scripts/package.ps1` 为单文件发布打包脚本，一键产出 `NcmToFBManager.exe`、用户发布 ZIP（含 `使用说明.txt`、`LICENSE`、`THIRD_PARTY_NOTICES.md`）、GPL-3.0 源码 ZIP 与全新 `SHA256SUMS.txt`。
+
 ## 0.2.2 - 2026-08-31
 
 - 修复同一曲目、同一音质播放期间网易云重复发出 `audioplayer.load` 时，桥接无条件创建新 session、导致 foobar2000 独占输出被释放并重开的短暂断音；重复 LOAD 现在就地吸收，真实换曲和音质切换仍会正常重建解码链。

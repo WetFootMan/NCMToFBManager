@@ -14,9 +14,11 @@ constexpr unsigned kMaxPauseHoldMs = 60000;
 std::atomic<bool> g_stopping{false};
 std::thread g_serverThread;
 std::thread g_pauseTimerThread;
+std::thread g_controlThread;
 std::mutex g_socketMutex;
 SOCKET g_listenSocket = INVALID_SOCKET;
 SOCKET g_clientSocket = INVALID_SOCKET;
+SOCKET g_controlListenSocket = INVALID_SOCKET;
 
 std::mutex g_tracksMutex;
 std::unordered_map<std::string, TrackDescriptor> g_tracks;
@@ -38,6 +40,25 @@ std::mutex g_stateMutex;
 std::condition_variable g_stateCv;
 PlaybackState g_state;
 std::atomic<bool> g_shouldMuteCloudMusic{false};
+std::atomic<bool> g_bridgeEnabled{true};
+
+std::wstring bridgeDisabledMarkerPath() {
+    DWORD chars = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (chars <= 1) return {};
+    std::wstring value(chars, L'\0');
+    const DWORD copied = GetEnvironmentVariableW(
+        L"LOCALAPPDATA", value.data(), static_cast<DWORD>(value.size()));
+    if (copied == 0 || copied >= value.size()) return {};
+    value.resize(copied);
+    value += L"\\FiosLivetube-NCMtoFB\\manager\\bridge.disabled";
+    return value;
+}
+
+bool readBridgeEnabledFromDisk() {
+    const std::wstring path = bridgeDisabledMarkerPath();
+    if (path.empty()) return true;
+    return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
 
 enum class MainActionKind {
     Start,
@@ -832,15 +853,67 @@ void muteCloudMusicSessions(std::vector<MutedSession>& muted) {
     }
 }
 
+void unmuteAllCloudMusicSessions() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMDeviceCollection> devices;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            IID_PPV_ARGS(&enumerator)))) return;
+    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices))) return;
+
+    UINT deviceCount = 0;
+    devices->GetCount(&deviceCount);
+    for (UINT deviceIndex = 0; deviceIndex < deviceCount; ++deviceIndex) {
+        ComPtr<IMMDevice> device;
+        ComPtr<IAudioSessionManager2> manager;
+        ComPtr<IAudioSessionEnumerator> sessions;
+        if (FAILED(devices->Item(deviceIndex, &device))) continue;
+        if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
+                nullptr, &manager))) continue;
+        if (FAILED(manager->GetSessionEnumerator(&sessions))) continue;
+        int count = 0;
+        sessions->GetCount(&count);
+        for (int i = 0; i < count; ++i) {
+            ComPtr<IAudioSessionControl> control;
+            ComPtr<IAudioSessionControl2> control2;
+            ComPtr<ISimpleAudioVolume> volume;
+            if (FAILED(sessions->GetSession(i, &control))) continue;
+            if (FAILED(control.As(&control2))) continue;
+            DWORD pid = 0;
+            if (FAILED(control2->GetProcessId(&pid)) || pid == 0) continue;
+            if (_wcsicmp(processImageName(pid).c_str(), L"cloudmusic.exe") != 0) continue;
+            if (SUCCEEDED(control.As(&volume))) {
+                volume->SetMute(FALSE, nullptr);
+            }
+        }
+    }
+}
+
 void restoreCloudMusicSessions(std::vector<MutedSession>& muted) {
     const size_t restored = muted.size();
     for (auto& entry : muted) {
-        if (entry.volume) entry.volume->SetMute(entry.wasMuted, nullptr);
+        if (entry.volume) entry.volume->SetMute(FALSE, nullptr);
     }
     muted.clear();
+    unmuteAllCloudMusicSessions();
     if (restored > 0) {
         diagnostics::logEvent("audio-session", "cloudmusic_restored", {},
             {{"session_count", static_cast<double>(restored)}});
+    }
+}
+
+void handleClientDisconnected();
+
+void setBridgeEnabled(bool enabled) {
+    g_bridgeEnabled.store(enabled);
+    if (!enabled) {
+        g_shouldMuteCloudMusic.store(false);
+        handleClientDisconnected();
+        {
+            std::lock_guard<std::mutex> guard(g_socketMutex);
+            if (g_clientSocket != INVALID_SOCKET) shutdown(g_clientSocket, SD_BOTH);
+        }
+        unmuteAllCloudMusicSessions();
     }
 }
 
@@ -904,7 +977,16 @@ void serverMain() {
     }
     logLine("NCM Bridge v2: listening on 127.0.0.1:37391");
 
+    auto lastDiskSync = std::chrono::steady_clock::time_point{};
     while (!g_stopping.load()) {
+        const auto loopNow = std::chrono::steady_clock::now();
+        if (loopNow - lastDiskSync >= std::chrono::milliseconds(500)) {
+            const bool diskEnabled = readBridgeEnabledFromDisk();
+            if (diskEnabled != g_bridgeEnabled.load()) {
+                setBridgeEnabled(diskEnabled);
+            }
+            lastDiskSync = loopNow;
+        }
         fd_set readSet;
         FD_ZERO(&readSet);
         FD_SET(listener, &readSet);
@@ -919,6 +1001,15 @@ void serverMain() {
         }
         SOCKET client = accept(listener, nullptr, nullptr);
         if (client == INVALID_SOCKET) continue;
+        if (!readBridgeEnabledFromDisk() || !g_bridgeEnabled.load()) {
+            g_bridgeEnabled.store(false);
+            static const char kDisabledReply[] =
+                "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n";
+            sendAll(client, kDisabledReply, sizeof(kDisabledReply) - 1);
+            shutdown(client, SD_BOTH);
+            closesocket(client);
+            continue;
+        }
         {
             std::lock_guard<std::mutex> guard(g_socketMutex);
             g_clientSocket = client;
@@ -930,7 +1021,7 @@ void serverMain() {
             logLine("NCM Bridge v2: BetterNCM connected");
             diagnostics::logEvent("bridge", "client_connected");
             bool connected = true;
-            while (!g_stopping.load() && connected) {
+            while (!g_stopping.load() && connected && g_bridgeEnabled.load()) {
                 fd_set clientRead;
                 FD_ZERO(&clientRead);
                 FD_SET(client, &clientRead);
@@ -942,6 +1033,15 @@ void serverMain() {
                 if (clientReady > 0) connected = receiveFrame(client);
 
                 const auto now = std::chrono::steady_clock::now();
+                if (now - lastDiskSync >= std::chrono::milliseconds(500)) {
+                    const bool diskEnabled = readBridgeEnabledFromDisk();
+                    lastDiskSync = now;
+                    if (!diskEnabled) {
+                        g_bridgeEnabled.store(false);
+                        g_shouldMuteCloudMusic.store(false);
+                        break;
+                    }
+                }
                 if (g_shouldMuteCloudMusic.load()) {
                     if (now - lastMuteScan >= std::chrono::milliseconds(250)) {
                         muteCloudMusicSessions(muted);
@@ -968,7 +1068,214 @@ void serverMain() {
         std::lock_guard<std::mutex> guard(g_socketMutex);
         g_listenSocket = INVALID_SOCKET;
     }
+    unmuteAllCloudMusicSessions();
     CoUninitialize();
+    WSACleanup();
+}
+
+class VolumeControlCallback : public main_thread_callback {
+public:
+    enum class Action { SetVolume, SetMute };
+
+    VolumeControlCallback(Action action, float dbValue, bool muteState)
+        : m_action(action), m_dbValue(dbValue), m_muteState(muteState) {}
+
+    void callback_run() override {
+        try {
+            diagnostics::setApplyingManagedVolume(true);
+            auto playback = playback_control::get();
+            if (m_action == Action::SetVolume) {
+                const float clamped = std::max(-100.0f, std::min(0.0f, m_dbValue));
+                playback->set_volume(clamped);
+                const float actual = playback->get_volume();
+                diagnostics::updateCachedVolume(actual);
+                diagnostics::setManagedVolumeTarget(
+                    clamped, clamped <= static_cast<float>(playback_control::volume_mute) + 0.01f);
+            } else {
+                const bool currentlyMuted = playback->is_muted();
+                if (currentlyMuted != m_muteState) {
+                    playback->volume_mute_toggle();
+                }
+                const float actual = playback->get_volume();
+                diagnostics::updateCachedVolume(actual);
+                diagnostics::setManagedVolumeTarget(actual, m_muteState);
+            }
+        } catch (...) {
+        }
+        diagnostics::setApplyingManagedVolume(false);
+    }
+
+private:
+    Action m_action;
+    float m_dbValue;
+    bool m_muteState;
+};
+
+std::string handleControlLine(const std::string& line) {
+    std::string trimmed = trim(line);
+    if (trimmed.empty()) return "ERR\n";
+
+    std::vector<std::string> tokens;
+    size_t pos = 0;
+    while (pos < trimmed.size()) {
+        while (pos < trimmed.size() && (trimmed[pos] == ' ' || trimmed[pos] == '\t')) ++pos;
+        if (pos >= trimmed.size()) break;
+        size_t next = pos;
+        while (next < trimmed.size() && trimmed[next] != ' ' && trimmed[next] != '\t') ++next;
+        tokens.push_back(trimmed.substr(pos, next - pos));
+        pos = next;
+    }
+    if (tokens.size() < 2 || tokens[1] != kProtocolMarker) return "ERR\n";
+
+    char outBuf[256]{};
+    if (tokens[0] == "STATUS") {
+        diagnostics::notifyMeterPolled();
+        const diagnostics::LiveAudioTelemetry t = diagnostics::getLiveTelemetry();
+        _snprintf_s(outBuf, _TRUNCATE,
+            "OK vol=%.2f muted=%d playing=%d paused=%d peak_dbfs=%.2f rms_dbfs=%.2f active=%d pre_vol=%d enabled=%d locked=%d\n",
+            static_cast<double>(t.volumeDb),
+            t.muted ? 1 : 0,
+            t.playing ? 1 : 0,
+            t.paused ? 1 : 0,
+            static_cast<double>(t.peakDbfs),
+            static_cast<double>(t.rmsDbfs),
+            t.signalActive ? 1 : 0,
+            t.preVolume ? 1 : 0,
+            g_bridgeEnabled.load() ? 1 : 0,
+            t.volumeLocked ? 1 : 0);
+        return std::string(outBuf);
+    }
+    if (tokens[0] == "LOCKVOL" && tokens.size() >= 3) {
+        const bool targetLock = (tokens[2] == "1" || _stricmp(tokens[2].c_str(), "true") == 0);
+        diagnostics::setVolumeLockEnabled(targetLock);
+        _snprintf_s(outBuf, _TRUNCATE, "OK locked=%d\n", targetLock ? 1 : 0);
+        return std::string(outBuf);
+    }
+    if (tokens[0] == "ENABLE" && tokens.size() >= 3) {
+        const bool targetEnabled = (tokens[2] == "1" || _stricmp(tokens[2].c_str(), "true") == 0);
+        setBridgeEnabled(targetEnabled);
+        _snprintf_s(outBuf, _TRUNCATE, "OK enabled=%d\n", targetEnabled ? 1 : 0);
+        return std::string(outBuf);
+    }
+    if (tokens[0] == "SETVOL" && tokens.size() >= 3) {
+        double parsedDb = 0.0;
+        if (!parseNumber(tokens[2], parsedDb)) return "ERR\n";
+        const float clampedDb = static_cast<float>(std::max(-100.0, std::min(0.0, parsedDb)));
+        const bool targetMuted = clampedDb <= static_cast<float>(playback_control::volume_mute) + 0.01f;
+        diagnostics::updateCachedVolume(clampedDb);
+        diagnostics::setManagedVolumeTarget(clampedDb, targetMuted);
+        main_thread_callback_manager::get()->add_callback(
+            new service_impl_t<VolumeControlCallback>(
+                VolumeControlCallback::Action::SetVolume, clampedDb, false));
+        _snprintf_s(outBuf, _TRUNCATE, "OK vol=%.2f\n", static_cast<double>(clampedDb));
+        return std::string(outBuf);
+    }
+    if (tokens[0] == "MUTE" && tokens.size() >= 3) {
+        const bool targetMute = (tokens[2] == "1" || _stricmp(tokens[2].c_str(), "true") == 0);
+        const diagnostics::LiveAudioTelemetry t = diagnostics::getLiveTelemetry();
+        if (targetMute) {
+            diagnostics::updateCachedVolume(static_cast<float>(playback_control::volume_mute));
+        } else {
+            diagnostics::updateCachedVolume(t.volumeDb);
+        }
+        diagnostics::setManagedVolumeTarget(t.volumeDb, targetMute);
+        main_thread_callback_manager::get()->add_callback(
+            new service_impl_t<VolumeControlCallback>(
+                VolumeControlCallback::Action::SetMute, 0.0f, targetMute));
+        _snprintf_s(outBuf, _TRUNCATE, "OK muted=%d\n", targetMute ? 1 : 0);
+        return std::string(outBuf);
+    }
+    return "ERR\n";
+}
+
+void controlServerMain() {
+    WSADATA data{};
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return;
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(kControlPort);
+    inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+
+    SOCKET listener = INVALID_SOCKET;
+    while (!g_stopping.load()) {
+        listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) break;
+        {
+            std::lock_guard<std::mutex> guard(g_socketMutex);
+            g_controlListenSocket = listener;
+        }
+        BOOL exclusive = TRUE;
+        setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+            reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+
+        if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != SOCKET_ERROR &&
+            listen(listener, 4) != SOCKET_ERROR) {
+            break;
+        }
+        const int bindError = WSAGetLastError();
+        closesocket(listener);
+        listener = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> guard(g_socketMutex);
+            g_controlListenSocket = INVALID_SOCKET;
+        }
+        if (bindError != WSAEADDRINUSE && bindError != WSAEACCES) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    if (listener == INVALID_SOCKET || g_stopping.load()) {
+        if (listener != INVALID_SOCKET) closesocket(listener);
+        {
+            std::lock_guard<std::mutex> guard(g_socketMutex);
+            g_controlListenSocket = INVALID_SOCKET;
+        }
+        WSACleanup();
+        return;
+    }
+
+    while (!g_stopping.load()) {
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(listener, &readSet);
+        timeval timeout{};
+        timeout.tv_usec = 200000;
+        const int ready = select(0, &readSet, nullptr, nullptr, &timeout);
+        if (ready <= 0) continue;
+
+        SOCKET client = accept(listener, nullptr, nullptr);
+        if (client == INVALID_SOCKET) continue;
+
+        DWORD ioTimeoutMs = 200;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+            reinterpret_cast<const char*>(&ioTimeoutMs), sizeof(ioTimeoutMs));
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
+            reinterpret_cast<const char*>(&ioTimeoutMs), sizeof(ioTimeoutMs));
+
+        std::string req;
+        req.reserve(256);
+        char buf[512];
+        while (!g_stopping.load() && req.size() < 512) {
+            const int n = recv(client, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, n);
+            const size_t nl = req.find('\n');
+            if (nl != std::string::npos) {
+                const std::string reply = handleControlLine(req.substr(0, nl));
+                sendAll(client, reply.data(), reply.size());
+                break;
+            }
+        }
+        shutdown(client, SD_BOTH);
+        closesocket(client);
+    }
+
+    closesocket(listener);
+    {
+        std::lock_guard<std::mutex> guard(g_socketMutex);
+        g_controlListenSocket = INVALID_SOCKET;
+    }
+    if (SUCCEEDED(comResult)) CoUninitialize();
     WSACleanup();
 }
 
@@ -1005,8 +1312,10 @@ bool getTrackDescriptor(const std::string& sessionId, TrackDescriptor& descripto
 void startServer() {
     if (g_serverThread.joinable()) return;
     g_stopping.store(false);
+    g_bridgeEnabled.store(readBridgeEnabledFromDisk());
     g_pauseTimerThread = std::thread(pauseTimerMain);
     g_serverThread = std::thread(serverMain);
+    g_controlThread = std::thread(controlServerMain);
 }
 
 void stopServer() {
@@ -1016,9 +1325,11 @@ void stopServer() {
         std::lock_guard<std::mutex> guard(g_socketMutex);
         if (g_clientSocket != INVALID_SOCKET) shutdown(g_clientSocket, SD_BOTH);
         if (g_listenSocket != INVALID_SOCKET) shutdown(g_listenSocket, SD_BOTH);
+        if (g_controlListenSocket != INVALID_SOCKET) shutdown(g_controlListenSocket, SD_BOTH);
     }
     if (g_serverThread.joinable()) g_serverThread.join();
     if (g_pauseTimerThread.joinable()) g_pauseTimerThread.join();
+    if (g_controlThread.joinable()) g_controlThread.join();
 }
 
 } // namespace ncmbridge

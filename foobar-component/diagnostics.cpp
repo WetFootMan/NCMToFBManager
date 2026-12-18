@@ -11,6 +11,8 @@ namespace ncmbridge::diagnostics {
 namespace {
 
 constexpr ULONGLONG kMarkerPollMs = 500;
+constexpr ULONGLONG kMeterHoldMs = 5000;
+constexpr ULONGLONG kSignalFreshMs = 400;
 constexpr double kWindowMs = 1000.0;
 constexpr double kGapWarningMs = 250.0;
 constexpr double kNearZeroThreshold = 1.0e-7;
@@ -18,8 +20,35 @@ constexpr double kNearZeroThreshold = 1.0e-7;
 std::atomic<bool> g_captureActive{false};
 std::atomic<bool> g_captureAcknowledged{false};
 std::atomic<ULONGLONG> g_nextMarkerPoll{0};
+std::atomic<ULONGLONG> g_lastMeterPollTick{0};
+std::atomic<ULONGLONG> g_lastChunkTick{0};
+std::atomic<bool> g_syncQueued{false};
+std::atomic<float> g_liveVolumeDb{0.0f};
+std::atomic<bool> g_liveMuted{false};
+std::atomic<bool> g_livePlaying{false};
+std::atomic<bool> g_livePaused{false};
+std::atomic<float> g_livePeakDbfs{-100.0f};
+std::atomic<float> g_liveRmsDbfs{-100.0f};
+std::atomic<bool> g_volumeLockEnabled{false};
+std::atomic<bool> g_hasManagedTarget{false};
+std::atomic<float> g_managedVolumeDb{0.0f};
+std::atomic<bool> g_managedMuted{false};
+std::atomic<bool> g_applyingManagedVolume{false};
+std::atomic<bool> g_enforceQueued{false};
 std::mutex g_markerMutex;
 std::mutex g_logMutex;
+
+bool meterRecentlyPolled() noexcept {
+    const ULONGLONG last = g_lastMeterPollTick.load(std::memory_order_relaxed);
+    if (last == 0) return false;
+    return (GetTickCount64() - last) <= kMeterHoldMs;
+}
+
+float linearToDbfs(double linear) noexcept {
+    if (!std::isfinite(linear) || linear <= 1.0e-5) return -100.0f;
+    const double db = 20.0 * std::log10(linear);
+    return static_cast<float>(std::max(-100.0, std::min(6.0, db)));
+}
 
 std::wstring diagnosticsRoot() {
     DWORD chars = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
@@ -111,7 +140,38 @@ int64_t queryFrequency() noexcept {
 class OutputCaptureCallback final : public playback_stream_capture_callback {
 public:
     void on_chunk(const audio_chunk& chunk) override {
-        m_timeline.noteChunk(chunk);
+        if ((meterRecentlyPolled() || captureActive()) &&
+            chunk.is_spec_valid() && !chunk.is_empty()) {
+            const audio_sample* values = chunk.get_data();
+            const size_t count = chunk.get_used_size();
+            if (values != nullptr && count > 0) {
+                double peak = 0.0;
+                double squareSum = 0.0;
+                for (size_t i = 0; i < count; ++i) {
+                    const double v = static_cast<double>(values[i]);
+                    const double a = std::abs(v);
+                    if (a > peak) peak = a;
+                    squareSum += v * v;
+                }
+                const double rms = std::sqrt(squareSum / static_cast<double>(count));
+                const float peakDb = linearToDbfs(peak);
+                const float rmsDb = linearToDbfs(rms);
+                const float prevPeak = g_livePeakDbfs.load(std::memory_order_relaxed);
+                const float prevRms = g_liveRmsDbfs.load(std::memory_order_relaxed);
+                const float smoothedPeak = peakDb >= prevPeak
+                    ? peakDb
+                    : std::max(peakDb, prevPeak - 1.5f);
+                const float smoothedRms = prevRms <= -95.0f
+                    ? rmsDb
+                    : (prevRms * 0.55f + rmsDb * 0.45f);
+                g_livePeakDbfs.store(smoothedPeak, std::memory_order_relaxed);
+                g_liveRmsDbfs.store(smoothedRms, std::memory_order_relaxed);
+                g_lastChunkTick.store(GetTickCount64(), std::memory_order_relaxed);
+            }
+        }
+        if (captureActive()) {
+            m_timeline.noteChunk(chunk);
+        }
     }
 
     void setSession(const std::string& sessionId) noexcept {
@@ -144,6 +204,8 @@ public:
 
     void on_playback_starting(play_control::t_track_command command,
                               bool paused) override {
+        g_livePlaying.store(true, std::memory_order_relaxed);
+        g_livePaused.store(paused, std::memory_order_relaxed);
         syncOutputCapture();
         logEvent("foobar", "playback_starting", {},
             {{"command", static_cast<double>(command)},
@@ -151,6 +213,7 @@ public:
     }
 
     void on_playback_new_track(metadb_handle_ptr track) override {
+        g_livePlaying.store(true, std::memory_order_relaxed);
         syncOutputCapture();
         std::string sessionId;
         if (track.is_valid()) extractSessionId(track->get_path(), sessionId);
@@ -160,6 +223,11 @@ public:
     }
 
     void on_playback_stop(play_control::t_stop_reason reason) override {
+        g_livePlaying.store(false, std::memory_order_relaxed);
+        g_livePaused.store(false, std::memory_order_relaxed);
+        g_lastChunkTick.store(0, std::memory_order_relaxed);
+        g_livePeakDbfs.store(-100.0f, std::memory_order_relaxed);
+        g_liveRmsDbfs.store(-100.0f, std::memory_order_relaxed);
         logEvent("foobar", "playback_stop", m_sessionId,
             {{"reason", static_cast<double>(reason)}});
         m_output.end("playback_stop");
@@ -173,17 +241,67 @@ public:
     }
 
     void on_playback_pause(bool paused) override {
+        g_livePaused.store(paused, std::memory_order_relaxed);
+        if (paused) {
+            g_lastChunkTick.store(0, std::memory_order_relaxed);
+            g_livePeakDbfs.store(-100.0f, std::memory_order_relaxed);
+            g_liveRmsDbfs.store(-100.0f, std::memory_order_relaxed);
+        }
         syncOutputCapture();
         logEvent("foobar", paused ? "playback_pause" : "playback_resume",
             m_sessionId);
     }
 
     void on_playback_time(double time) override {
+        g_livePlaying.store(true, std::memory_order_relaxed);
         syncOutputCapture();
         logEvent("foobar", "playback_time", m_sessionId, {{"seconds", time}});
     }
 
     void on_volume_change(float value) override {
+        updateCachedVolume(value);
+        if (g_volumeLockEnabled.load(std::memory_order_relaxed) &&
+            g_hasManagedTarget.load(std::memory_order_relaxed) &&
+            meterRecentlyPolled() &&
+            !g_applyingManagedVolume.load(std::memory_order_relaxed)) {
+            const float targetDb = g_managedMuted.load(std::memory_order_relaxed)
+                ? static_cast<float>(playback_control::volume_mute)
+                : g_managedVolumeDb.load(std::memory_order_relaxed);
+            if (std::abs(value - targetDb) > 0.35f) {
+                bool expected = false;
+                if (g_enforceQueued.compare_exchange_strong(
+                        expected, true, std::memory_order_relaxed)) {
+                    try {
+                        class EnforceVolumeCallback : public main_thread_callback {
+                        public:
+                            void callback_run() override {
+                                g_enforceQueued.store(false, std::memory_order_relaxed);
+                                if (!g_volumeLockEnabled.load(std::memory_order_relaxed) ||
+                                    !g_hasManagedTarget.load(std::memory_order_relaxed) ||
+                                    !meterRecentlyPolled()) {
+                                    return;
+                                }
+                                try {
+                                    const float db = g_managedMuted.load(std::memory_order_relaxed)
+                                        ? static_cast<float>(playback_control::volume_mute)
+                                        : g_managedVolumeDb.load(std::memory_order_relaxed);
+                                    g_applyingManagedVolume.store(true, std::memory_order_relaxed);
+                                    auto playback = playback_control::get();
+                                    playback->set_volume(db);
+                                    updateCachedVolume(playback->get_volume());
+                                } catch (...) {
+                                }
+                                g_applyingManagedVolume.store(false, std::memory_order_relaxed);
+                            }
+                        };
+                        main_thread_callback_manager::get()->add_callback(
+                            new service_impl_t<EnforceVolumeCallback>());
+                    } catch (...) {
+                        g_enforceQueued.store(false, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
         syncOutputCapture();
         logEvent("foobar", "volume_change", m_sessionId,
             {{"decibels", static_cast<double>(value)}});
@@ -192,6 +310,10 @@ public:
     void on_playback_edited(metadb_handle_ptr) override {}
     void on_playback_dynamic_info(const file_info&) override {}
     void on_playback_dynamic_info_track(const file_info&) override {}
+
+    void ensureMeterSync() noexcept {
+        syncOutputCapture();
+    }
 
     void stop() noexcept {
         if (!m_outputRegistered) return;
@@ -209,13 +331,18 @@ public:
 
 private:
     void syncOutputCapture() noexcept {
-        const bool active = captureActive();
-        if (active == m_outputRegistered) return;
+        const bool wantCapture = captureActive() || meterRecentlyPolled();
+        if (wantCapture == m_outputRegistered) return;
         try {
-            if (active) {
-                playback_stream_capture_v2::get()->add_callback_v2(&m_output, 0.1);
+            if (wantCapture) {
+                auto api = playback_stream_capture::get();
+                playback_stream_capture_v2::ptr v2;
+                if (v2 &= api) v2->add_callback_v2(&m_output, 0.05);
+                else api->add_callback(&m_output);
                 m_outputRegistered = true;
-                logEvent("foobar-output", "capture_registered", m_sessionId);
+                if (captureActive()) {
+                    logEvent("foobar-output", "capture_registered", m_sessionId);
+                }
             } else {
                 playback_stream_capture::get()->remove_callback(&m_output);
                 m_outputRegistered = false;
@@ -234,6 +361,17 @@ private:
     std::string m_sessionId;
     OutputCaptureCallback m_output;
 
+};
+
+class MeterSyncCallback : public main_thread_callback {
+public:
+    void callback_run() override {
+        g_syncQueued.store(false, std::memory_order_relaxed);
+        initLiveStateOnMainThread();
+        if (g_diagnosticPlaybackCallback != nullptr) {
+            g_diagnosticPlaybackCallback->ensureMeterSync();
+        }
+    }
 };
 
 play_callback_static_factory_t<DiagnosticPlaybackCallback> g_playbackFactory;
@@ -448,6 +586,79 @@ void AudioTimeline::emitWindow(int64_t qpc) noexcept {
          {"peak", m_peak},
          {"rms", rms},
          {"near_zero_fraction", nearZeroFraction}});
+}
+
+void updateCachedVolume(float volumeDb) noexcept {
+    if (volumeDb <= static_cast<float>(playback_control::volume_mute) + 0.01f) {
+        g_liveMuted.store(true, std::memory_order_relaxed);
+    } else {
+        g_liveMuted.store(false, std::memory_order_relaxed);
+        g_liveVolumeDb.store(std::max(-100.0f, std::min(0.0f, volumeDb)),
+            std::memory_order_relaxed);
+    }
+}
+
+void setManagedVolumeTarget(float volumeDb, bool muted) noexcept {
+    g_managedMuted.store(muted, std::memory_order_relaxed);
+    if (!muted) {
+        g_managedVolumeDb.store(std::max(-100.0f, std::min(0.0f, volumeDb)),
+            std::memory_order_relaxed);
+    }
+    g_hasManagedTarget.store(true, std::memory_order_relaxed);
+}
+
+void setVolumeLockEnabled(bool enabled) noexcept {
+    g_volumeLockEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+void setApplyingManagedVolume(bool applying) noexcept {
+    g_applyingManagedVolume.store(applying, std::memory_order_relaxed);
+}
+
+void initLiveStateOnMainThread() noexcept {
+    try {
+        auto playback = playback_control::get();
+        const float vol = playback->get_volume();
+        updateCachedVolume(vol);
+        g_livePlaying.store(playback->is_playing(), std::memory_order_relaxed);
+        g_livePaused.store(playback->is_paused(), std::memory_order_relaxed);
+    } catch (...) {
+    }
+}
+
+void notifyMeterPolled() noexcept {
+    g_lastMeterPollTick.store(GetTickCount64(), std::memory_order_relaxed);
+    bool expected = false;
+    if (g_syncQueued.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+        try {
+            main_thread_callback_manager::get()->add_callback(
+                new service_impl_t<MeterSyncCallback>());
+        } catch (...) {
+            g_syncQueued.store(false, std::memory_order_relaxed);
+        }
+    }
+}
+
+LiveAudioTelemetry getLiveTelemetry() noexcept {
+    LiveAudioTelemetry t;
+    t.volumeDb = g_liveVolumeDb.load(std::memory_order_relaxed);
+    t.muted = g_liveMuted.load(std::memory_order_relaxed);
+    t.playing = g_livePlaying.load(std::memory_order_relaxed);
+    t.paused = g_livePaused.load(std::memory_order_relaxed);
+    t.preVolume = true;
+    t.volumeLocked = g_volumeLockEnabled.load(std::memory_order_relaxed);
+    const ULONGLONG lastChunk = g_lastChunkTick.load(std::memory_order_relaxed);
+    const bool fresh = lastChunk != 0 && (GetTickCount64() - lastChunk) <= kSignalFreshMs;
+    if (fresh && t.playing && !t.paused) {
+        t.signalActive = true;
+        t.peakDbfs = g_livePeakDbfs.load(std::memory_order_relaxed);
+        t.rmsDbfs = g_liveRmsDbfs.load(std::memory_order_relaxed);
+    } else {
+        t.signalActive = false;
+        t.peakDbfs = -100.0f;
+        t.rmsDbfs = -100.0f;
+    }
+    return t;
 }
 
 void shutdown() noexcept {

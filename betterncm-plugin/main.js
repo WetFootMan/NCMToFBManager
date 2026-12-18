@@ -134,24 +134,10 @@
     if (current.playing && !current.paused) sendPlay(current);
   }
 
-  async function launchFoobar() {
-    const now = Date.now();
-    if (now - state.launchAt < 15000) return;
-    state.launchAt = now;
-    const path = (localStorage.getItem(FOOBAR_PATH_KEY) || DEFAULT_FOOBAR_PATH).trim();
-    try {
-      if (!path || /["\r\n]/.test(path)) throw new Error("foobar2000 路径无效");
-      await betterncm.app.exec(`\"${path}\"`, false, true);
-      log("已请求启动 foobar2000", path);
-    } catch (error) {
-      warn("启动 foobar2000 失败", error);
-    }
-  }
-
   function scheduleReconnect() {
     clearTimeout(state.reconnectTimer);
     if (!state.enabled) return;
-    state.reconnectTimer = setTimeout(connect, 1500);
+    state.reconnectTimer = setTimeout(connect, 2000);
   }
 
   function connect() {
@@ -171,13 +157,15 @@
     ws.addEventListener("close", () => {
       if (state.ws === ws) state.ws = null;
       if (state.enabled) {
-        setStatus("foobar2000 未连接，正在重试…");
-        launchFoobar();
+        clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = 0;
+        setStatus("foobar2000 已断开；桥接已停止，网易云恢复原声（等待 foobar2000 重新启动…）");
+        log("foobar2000 连接已断开，桥接已停止");
         scheduleReconnect();
       }
     });
     ws.addEventListener("error", () => {
-      if (state.ws === ws) setStatus("连接失败，尝试启动 foobar2000…");
+      if (state.ws === ws) setStatus("foobar2000 未连接");
     });
   }
 
@@ -686,6 +674,7 @@
 
   function observeChannelCall(command, args) {
     if (!state.enabled || typeof command !== "string") return;
+    if (!state.ws && (command === "audioplayer.load" || command === "audioplayer.play")) connect();
     if (command === "audioplayer.load") captureLoad(args);
     else if (command === "audioplayer.play") markPlay();
     else if (command === "audioplayer.pause") markPause();
@@ -776,7 +765,7 @@
         .nfpb-note { opacity:.72; font-size:13px; }
       </style>
       <div class="nfpb">
-        <h2>FiosLivetube-NCMtoFB 0.2.2</h2>
+        <h2>FiosLivetube-NCMtoFB 0.2.3</h2>
         <div class="nfpb-card">
           <div class="nfpb-row"><span>状态</span><strong data-role="status"></strong></div>
           <div class="nfpb-row"><span>当前音频源</span><span data-role="source"></span></div>
@@ -819,7 +808,7 @@
       if (state.enabled) connect();
       else setStatus("桥接已关闭");
     } catch (error) {
-      warn("0.2.2 初始化失败", error);
+      warn("0.2.3 初始化失败", error);
       setStatus(`初始化失败：${error && error.message ? error.message : error}`);
     }
   });

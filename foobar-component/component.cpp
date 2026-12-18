@@ -5,7 +5,7 @@
 
 DECLARE_COMPONENT_VERSION(
     "FiosLivetube-NCMtoFB",
-    "0.2.2",
+    "0.2.3",
     "Relays NetEase Cloud Music source URLs and one-way playback commands "
     "to foobar2000, where the original compressed stream is decoded. "
     "Supported jymaster sessions can use the locally installed NetEase "
@@ -19,7 +19,10 @@ namespace {
 
 class bridgeLifecycle : public initquit {
 public:
-    void on_init() override { ncmbridge::startServer(); }
+    void on_init() override {
+        ncmbridge::diagnostics::initLiveStateOnMainThread();
+        ncmbridge::startServer();
+    }
     void on_quit() override {
         ncmbridge::diagnostics::shutdown();
         ncmbridge::stopServer();

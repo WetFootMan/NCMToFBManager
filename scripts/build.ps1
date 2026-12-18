@@ -4,7 +4,8 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string] $Configuration = 'Release',
     [string] $SdkRoot = '',
-    [string] $MSBuildPath = ''
+    [string] $MSBuildPath = '',
+    [string] $PlatformToolset = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,8 +44,28 @@ if ([string]::IsNullOrWhiteSpace($MSBuildPath) -or -not (Test-Path -LiteralPath 
     throw 'MSBuild was not found. Install Visual Studio 2022 Desktop development with C++ or pass -MSBuildPath.'
 }
 
+if ([string]::IsNullOrWhiteSpace($PlatformToolset)) {
+    $msbuildBinDir = Split-Path -Parent $MSBuildPath
+    $vsRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $msbuildBinDir))
+    if ((Split-Path -Leaf $msbuildBinDir) -eq 'amd64') {
+        $vsRoot = Split-Path -Parent $vsRoot
+    }
+    $v142Props = Join-Path $vsRoot 'MSBuild\Microsoft\VC\v160\Platforms\x64\PlatformToolsets\v142\Toolset.props'
+    $v143Props = Join-Path $vsRoot 'MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets\v143\Toolset.props'
+    if (Test-Path -LiteralPath $v142Props) {
+        $PlatformToolset = 'v142'
+    }
+    elseif (Test-Path -LiteralPath $v143Props) {
+        $PlatformToolset = 'v143'
+    }
+    else {
+        $PlatformToolset = 'v142'
+    }
+}
+
 $project = Join-Path $repoRoot 'foobar-component\foo_ncm_pcm_bridge.vcxproj'
-& $MSBuildPath $project /m /t:Rebuild "/p:Configuration=$Configuration" /p:Platform=x64 /p:PlatformToolset=v142 "/p:FoobarSdkRoot=$SdkRoot" /verbosity:minimal
+$compatProps = Join-Path $repoRoot 'foobar-component\compat-crt.props'
+& $MSBuildPath $project /m /t:Rebuild "/p:Configuration=$Configuration" /p:Platform=x64 "/p:PlatformToolset=$PlatformToolset" /p:WindowsTargetPlatformVersion=10.0 "/p:FoobarSdkRoot=$SdkRoot" "/p:ForceImportAfterCppProps=$compatProps" /verbosity:minimal
 if ($LASTEXITCODE -ne 0) { throw "MSBuild failed with exit code $LASTEXITCODE" }
 
 $dll = Join-Path $repoRoot "foobar-component\build\$Configuration\foo_ncm_pcm_bridge.dll"
